@@ -287,6 +287,9 @@ class SpatialVisionEngine:
         for p_idx in range(len(kpts_all)):
             kp = kpts_all[p_idx] / np.array([sh_w, sh_h], dtype=np.float32)
             sc = scores_all[p_idx]
+            # Reject low-confidence phantom furniture/rug boxes (real people score ~0.60-0.85; phantoms score ~0.20)
+            if float(np.mean(sc[:13])) < 0.42:
+                continue
 
             for side_idx, (s_i, e_i, w_i, h_i, a_i) in enumerate(((5, 7, 9, 11, 15), (6, 8, 10, 12, 16))):
                 if sc[s_i] > 0.25 and sc[e_i] > 0.25:
