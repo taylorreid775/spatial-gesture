@@ -306,7 +306,7 @@ class SpatialVisionEngine:
                     if sc[j] > 0.25:
                         cv2.circle(frame, (int(kp[j][0] * w), int(kp[j][1] * h)), 4, (255, 210, 80), -1)
 
-                if sc[w_i] < 0.52 or sc[e_i] < 0.45 or sc[s_i] < 0.40:
+                if sc[w_i] < 0.40 or sc[e_i] < 0.40 or sc[s_i] < 0.40:
                     continue
 
                 s_pt, e_pt, w_pt, hip_pt = kp[s_i], kp[e_i], kp[w_i], kp[h_i]
