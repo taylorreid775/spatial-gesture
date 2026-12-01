@@ -137,8 +137,9 @@ class SpatialVisionEngine:
         self.room_z_map: Optional[np.ndarray] = None  # (518, 518) relative 3D depth map of static room
 
         self.zones: list[DeviceZone] = []
-        self.wake_hold_sec: float = 0.25
-        self.cooldown_sec: float = 1.80
+        self.wake_hold_sec: float = 0.20
+        self.cooldown_sec: float = 1.50
+        self.cover_cooldown_sec: float = 4.50
         self.dropout_grace_sec: float = 0.35
         self.ema_alpha: float = 0.45
 
@@ -149,6 +150,9 @@ class SpatialVisionEngine:
         self._hover_entity: Optional[str] = None
         self._hover_started_at: float = 0.0
         self._last_trigger_at: float = 0.0
+        self._last_trigger_entity: str = ""
+        self._require_arm_reset: bool = False
+        self._rest_frames: int = 0
         self._was_fist: bool = False
         self._smooth_origin: Optional[tuple[float, float]] = None
         self._smooth_tip: Optional[tuple[float, float]] = None
@@ -331,6 +335,13 @@ class SpatialVisionEngine:
                     if best_choice is None or rank < best_choice[0]:
                         best_choice = (rank, side_idx, kp, sc, s_pt, e_pt, w_pt, hip_pt, ank_pt)
 
+        if best_choice is None:
+            self._rest_frames += 1
+            if self._rest_frames >= 3:
+                self._require_arm_reset = False
+        else:
+            self._rest_frames = 0
+
         if best_choice is not None:
             _, chosen_arm_side, kp, sc, s_pt, e_pt, w_pt, hip_pt, ank_pt = best_choice
             coco_to_mp = {5: "11", 6: "12", 7: "13", 8: "14", 9: "15", 10: "16"}
@@ -466,7 +477,9 @@ class SpatialVisionEngine:
             track_x, track_y = wrist_xy if wrist_xy is not None else (s_tip[0], s_tip[1])
 
             if self._locked_entity is None:
-                if not is_pointing_pose:
+                req_cd = self.cover_cooldown_sec if (hit_entity or "").startswith("cover.") else self.cooldown_sec
+                in_cooldown = (now - self._last_trigger_at) < req_cd
+                if not is_pointing_pose or self._require_arm_reset or in_cooldown:
                     hit_entity = None
                 if hit_entity != self._hover_entity:
                     self._hover_entity = hit_entity
@@ -474,7 +487,7 @@ class SpatialVisionEngine:
                 held_sec = (now - self._hover_started_at) if hit_entity else 0.0
                 wake_progress = min(1.0, held_sec / self.wake_hold_sec) if hit_entity else 0.0
 
-                if hit_entity and wake_progress >= 1.0 and (now - self._last_trigger_at) >= self.cooldown_sec:
+                if hit_entity and wake_progress >= 1.0:
                     self._locked_entity = hit_entity
                     self._locked_arm_side = chosen_arm_side
                     matched = next((z.name for z in self.zones if z.entity_id == hit_entity), hit_entity)
@@ -517,6 +530,8 @@ class SpatialVisionEngine:
                         self._locked_entity = None
                         self._hover_entity = None
                         self._last_trigger_at = now
+                        self._last_trigger_entity = entity
+                        self._require_arm_reset = True
                         self.status["last_triggered"] = {"entity_id": entity, "action": "turn_on", "at": time.time()}
                         if on_action:
                             on_action(entity, "turn_on", None)
@@ -529,6 +544,8 @@ class SpatialVisionEngine:
                         self._locked_entity = None
                         self._hover_entity = None
                         self._last_trigger_at = now
+                        self._last_trigger_entity = entity
+                        self._require_arm_reset = True
                         self.status["last_triggered"] = {"entity_id": entity, "action": "turn_off", "at": time.time()}
                         if on_action:
                             on_action(entity, "turn_off", None)
@@ -540,6 +557,8 @@ class SpatialVisionEngine:
                     self._locked_entity = None
                     self._hover_entity = None
                     self._last_trigger_at = now
+                    self._last_trigger_entity = entity
+                    self._require_arm_reset = True
                     self.status["last_triggered"] = {"entity_id": entity, "action": "toggle", "at": time.time()}
                     if on_action:
                         on_action(entity, "toggle", None)
