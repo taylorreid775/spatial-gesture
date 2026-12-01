@@ -142,9 +142,8 @@ class SpatialVisionEngine:
         )
         self.zones: list[DeviceZone] = []
         self.wake_hold_sec: float = 0.30
-        self.dwell_toggle_sec: float = 0.85
-        self.cooldown_sec: float = 0.90
-        self.dropout_grace_sec: float = 0.35
+        self.cooldown_sec: float = 2.00
+        self.dropout_grace_sec: float = 0.30
         self.ema_alpha: float = 0.50
 
         self._hover_entity: Optional[str] = None
@@ -221,11 +220,12 @@ class SpatialVisionEngine:
             pose_res = self._pose.detect(mp_image)
             if pose_res.pose_landmarks:
                 plm = pose_res.pose_landmarks[0]
-                candidates = [(13, 15), (14, 16)]
-                best_arm = min(candidates, key=lambda idx: plm[idx[1]].y)
-                elbow, wrist = plm[best_arm[0]], plm[best_arm[1]]
-                if wrist.visibility > 0.35 and elbow.visibility > 0.35:
-                    # Use elbow -> wrist (much more stable than PoseLandmarker's noisy index point)
+                candidates = [(11, 13, 15), (12, 14, 16)]  # (shoulder, elbow, wrist)
+                best_arm = min(candidates, key=lambda idx: plm[idx[2]].y)
+                shoulder, elbow, wrist = plm[best_arm[0]], plm[best_arm[1]], plm[best_arm[2]]
+                # Require intentional raised/extended arm so walking past with arms down never triggers
+                arm_raised = wrist.y <= shoulder.y + 0.14
+                if wrist.visibility > 0.40 and elbow.visibility > 0.40 and arm_raised:
                     ray_origin = (elbow.x, elbow.y)
                     ray_tip = (wrist.x, wrist.y)
 
@@ -340,17 +340,8 @@ class SpatialVisionEngine:
                 if dx_abs > 0.22:
                     self._locked_entity = None
                     self._hover_entity = None
-                # Fist gesture -> immediate toggle!
-                elif is_fist and not self._was_fist:
-                    entity = self._locked_entity
-                    self._locked_entity = None
-                    self._hover_entity = None
-                    self._last_trigger_at = now
-                    self.status["last_triggered"] = {"entity_id": entity, "action": "toggle", "at": time.time()}
-                    if on_action:
-                        on_action(entity, "toggle", None)
-                # Quick flick UP/DOWN within 0.45s of locking -> full open/on or close/off!
-                elif lock_elapsed < 0.45 and abs(dy) >= 0.09:
+                # Quick or deliberate UP/DOWN movement -> open_cover/turn_on (UP) or close_cover/turn_off (DOWN)
+                elif abs(dy) >= 0.065:
                     entity = self._locked_entity
                     act = "turn_on" if dy > 0 else "turn_off"
                     self._locked_entity = None
@@ -359,22 +350,8 @@ class SpatialVisionEngine:
                     self.status["last_triggered"] = {"entity_id": entity, "action": act, "at": time.time()}
                     if on_action:
                         on_action(entity, act, None)
-                # Controlled UP/DOWN hand movement -> continuous level (0..100%)
-                elif abs(dy) >= 0.035:
-                    self._drag_started = True
-                    target_level = max(0, min(100, round(self._drag_base_level + dy * 400)))
-                    if (now - self._last_drag_emit_at) >= 0.28 and target_level != self._last_drag_level:
-                        self._last_drag_emit_at = now
-                        self._last_drag_level = target_level
-                        if on_action:
-                            on_action(self._locked_entity, "set_level", target_level)
-
-                    hx, hy = int(cur_x * w), int(cur_y * h)
-                    cv2.rectangle(frame, (hx + 20, hy - 50), (hx + 36, hy + 50), (40, 44, 56), -1)
-                    cv2.rectangle(frame, (hx + 20, hy + 50 - target_level), (hx + 36, hy + 50), (80, 230, 140), -1)
-                    cv2.putText(frame, f"{target_level}%", (hx + 44, hy + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-                # Steady dwell without moving -> toggle!
-                elif not self._drag_started and lock_elapsed >= self.dwell_toggle_sec:
+                # Fist gesture -> toggle (only when not moving vertically, for lights/fans)
+                elif is_fist and not self._was_fist and lock_elapsed > 0.20:
                     entity = self._locked_entity
                     self._locked_entity = None
                     self._hover_entity = None
