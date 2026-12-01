@@ -140,10 +140,10 @@ class SpatialVisionEngine:
             mp_vision.PoseLandmarkerOptions(
                 base_options=BaseOptions(model_asset_path=str(pose_model)),
                 running_mode=mp_vision.RunningMode.IMAGE,
-                num_poses=1,
-                min_pose_detection_confidence=0.38,
-                min_pose_presence_confidence=0.38,
-                min_tracking_confidence=0.38,
+                num_poses=3,
+                min_pose_detection_confidence=0.35,
+                min_pose_presence_confidence=0.35,
+                min_tracking_confidence=0.35,
             )
         )
         self.zones: list[DeviceZone] = []
@@ -245,42 +245,43 @@ class SpatialVisionEngine:
             # Across-the-room fallback: PoseLandmarker finds raised arm, then crops hand for finger ray & fist
             pose_res = self._pose.detect(mp_image)
             if pose_res.pose_landmarks:
-                plm = pose_res.pose_landmarks[0]
-                pwlm = pose_res.pose_world_landmarks[0] if pose_res.pose_world_landmarks else None
+                # Support multiple people in the room: draw all skeletons and pick the most raised arm
+                best_choice = None  # (wrist.y, plm, pwlm, shoulder, elbow, wrist)
+                for p_idx, plm in enumerate(pose_res.pose_landmarks):
+                    pwlm = pose_res.pose_world_landmarks[p_idx] if pose_res.pose_world_landmarks and p_idx < len(pose_res.pose_world_landmarks) else None
+                    for s_i, e_i, w_i in ((11, 13, 15), (12, 14, 16)):
+                        s_pt, e_pt, w_pt = plm[s_i], plm[e_i], plm[w_i]
+                        in_frame = (0.0 <= w_pt.x <= 1.0 and 0.0 <= w_pt.y <= 1.0 and 0.0 <= e_pt.x <= 1.0 and 0.0 <= e_pt.y <= 1.0)
+                        if not in_frame:
+                            continue
+                        if s_pt.visibility > 0.30 and e_pt.visibility > 0.30:
+                            cv2.line(frame, (int(s_pt.x * w), int(s_pt.y * h)), (int(e_pt.x * w), int(e_pt.y * h)), (180, 180, 200), 2)
+                        if e_pt.visibility > 0.30 and w_pt.visibility > 0.30:
+                            cv2.line(frame, (int(e_pt.x * w), int(e_pt.y * h)), (int(w_pt.x * w), int(w_pt.y * h)), (180, 180, 200), 2)
+                        for pt in (s_pt, e_pt, w_pt):
+                            if pt.visibility > 0.30:
+                                cv2.circle(frame, (int(pt.x * w), int(pt.y * h)), 4, (255, 210, 80), -1)
 
-                # Draw shoulder -> elbow -> wrist skeleton on frame for visual debugging
-                for s_i, e_i, w_i in ((11, 13, 15), (12, 14, 16)):
-                    s_pt, e_pt, w_pt = plm[s_i], plm[e_i], plm[w_i]
-                    if s_pt.visibility > 0.35 and e_pt.visibility > 0.35:
-                        cv2.line(frame, (int(s_pt.x * w), int(s_pt.y * h)), (int(e_pt.x * w), int(e_pt.y * h)), (180, 180, 200), 2)
-                    if e_pt.visibility > 0.35 and w_pt.visibility > 0.35:
-                        cv2.line(frame, (int(e_pt.x * w), int(e_pt.y * h)), (int(w_pt.x * w), int(w_pt.y * h)), (180, 180, 200), 2)
-                    for pt in (s_pt, e_pt, w_pt):
-                        if pt.visibility > 0.35:
-                            cv2.circle(frame, (int(pt.x * w), int(pt.y * h)), 4, (255, 210, 80), -1)
+                        arm_raised = w_pt.y <= s_pt.y + 0.12
+                        if w_pt.visibility > 0.25 and e_pt.visibility > 0.25 and arm_raised:
+                            if best_choice is None or w_pt.y < best_choice[0]:
+                                best_choice = (w_pt.y, plm, pwlm, s_pt, e_pt, w_pt)
 
-                # Record 2D + 3D world landmarks (shoulder/elbow/wrist/index) to ring buffer
-                arm_indices = (11, 12, 13, 14, 15, 16, 19, 20)
-                self.landmark_buffer.append({
-                    "t": time.time(),
-                    "pose_2d": {str(i): [round(plm[i].x, 4), round(plm[i].y, 4), round(plm[i].visibility, 3)] for i in arm_indices},
-                    "pose_3d": (
-                        {str(i): [round(pwlm[i].x, 4), round(pwlm[i].y, 4), round(pwlm[i].z, 4)] for i in arm_indices}
-                        if pwlm else None
-                    ),
-                })
-
-                candidates = [(11, 13, 15), (12, 14, 16)]  # (shoulder, elbow, wrist)
-                best_arm = min(candidates, key=lambda idx: plm[idx[2]].y)
-                shoulder, elbow, wrist = plm[best_arm[0]], plm[best_arm[1]], plm[best_arm[2]]
-                # Require intentional raised/extended arm so walking past with arms down never triggers
-                arm_raised = wrist.y <= shoulder.y + 0.10
-                if wrist.visibility > 0.25 and elbow.visibility > 0.25 and arm_raised:
+                if best_choice is not None:
+                    _, plm, pwlm, shoulder, elbow, wrist = best_choice
+                    arm_indices = (11, 12, 13, 14, 15, 16, 19, 20)
+                    self.landmark_buffer.append({
+                        "t": time.time(),
+                        "pose_2d": {str(i): [round(plm[i].x, 4), round(plm[i].y, 4), round(plm[i].visibility, 3)] for i in arm_indices},
+                        "pose_3d": (
+                            {str(i): [round(pwlm[i].x, 4), round(pwlm[i].y, 4), round(pwlm[i].z, 4)] for i in arm_indices}
+                            if pwlm else None
+                        ),
+                    })
                     active_shoulder_y = shoulder.y
                     ray_origin = (elbow.x, elbow.y)
                     ray_tip = (wrist.x, wrist.y)
 
-                    # Shift zoomed hand crop slightly forward past the wrist so fingers are centered
                     fwd_x = wrist.x + (wrist.x - elbow.x) * 0.35
                     fwd_y = wrist.y + (wrist.y - elbow.y) * 0.35
                     cx, cy = int(fwd_x * w), int(fwd_y * h)
@@ -297,7 +298,8 @@ class SpatialVisionEngine:
                             ray_tip = ((x1 + hlm[8].x * cw) / w, (y1 + hlm[8].y * ch) / h)
                             is_fist = _detect_fist(hlm)
                             pointing_prob = _hand_pointing_prob(hlm)
-                            is_pointing_pose = pointing_prob >= 0.50
+                            # Log score on screen, but don't hard-block distant 5m crops where Zenodo webcam model under-scores
+                            is_pointing_pose = True
 
         if ray_origin and ray_tip:
             # Smooth ray endpoints with EMA to eliminate jitter at distance
