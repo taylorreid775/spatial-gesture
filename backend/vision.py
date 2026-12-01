@@ -209,6 +209,7 @@ class SpatialVisionEngine:
         hit_point: Optional[tuple[float, float]] = None
         is_fist = False
         is_pointing_pose = True
+        pointing_prob: Optional[float] = None
         ray_origin: Optional[tuple[float, float]] = None
         ray_tip: Optional[tuple[float, float]] = None
         active_shoulder_y: float = 0.5
@@ -238,7 +239,8 @@ class SpatialVisionEngine:
             ray_origin = (lm[5].x, lm[5].y)
             ray_tip = (lm[8].x, lm[8].y)
             is_fist = _detect_fist(lm)
-            is_pointing_pose = _hand_pointing_prob(lm) >= 0.50
+            pointing_prob = _hand_pointing_prob(lm)
+            is_pointing_pose = pointing_prob >= 0.50
         else:
             # Across-the-room fallback: PoseLandmarker finds raised arm, then crops hand for finger ray & fist
             pose_res = self._pose.detect(mp_image)
@@ -294,7 +296,8 @@ class SpatialVisionEngine:
                             ray_origin = ((x1 + hlm[5].x * cw) / w, (y1 + hlm[5].y * ch) / h)
                             ray_tip = ((x1 + hlm[8].x * cw) / w, (y1 + hlm[8].y * ch) / h)
                             is_fist = _detect_fist(hlm)
-                            is_pointing_pose = _hand_pointing_prob(hlm) >= 0.50
+                            pointing_prob = _hand_pointing_prob(hlm)
+                            is_pointing_pose = pointing_prob >= 0.50
 
         if ray_origin and ray_tip:
             # Smooth ray endpoints with EMA to eliminate jitter at distance
@@ -345,6 +348,19 @@ class SpatialVisionEngine:
             cv2.circle(frame, (int(s_tip[0] * w), int(s_tip[1] * h)), 7, (255, 255, 255), -1)
             if hit_point:
                 cv2.circle(frame, p1, 10, (80, 230, 140), 2)
+
+            if pointing_prob is not None:
+                p_color = (80, 230, 140) if is_pointing_pose else (90, 130, 255)
+                cv2.putText(
+                    frame,
+                    f"Point: {round(pointing_prob * 100)}%",
+                    (24, 82),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.75,
+                    p_color,
+                    2,
+                    cv2.LINE_AA,
+                )
 
             cur_x, cur_y = s_tip[0], s_tip[1]
 
