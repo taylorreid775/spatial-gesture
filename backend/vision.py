@@ -15,13 +15,15 @@ from mediapipe.tasks.python import vision as mp_vision
 
 MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "hand_landmarker.task"
 MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+POSE_MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "pose_landmarker_lite.task"
+POSE_MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task"
 
 
-def _ensure_model() -> Path:
-    if not MODEL_PATH.exists():
-        MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
-        urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
-    return MODEL_PATH
+def _ensure_model(path: Path = MODEL_PATH, url: str = MODEL_URL) -> Path:
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        urllib.request.urlretrieve(url, path)
+    return path
 
 
 @dataclass
@@ -105,16 +107,28 @@ class SpatialVisionEngine:
     """Processes camera frames for pointing rays, wake-hold, pinch triggers, and auto-calibration."""
 
     def __init__(self) -> None:
-        model_path = _ensure_model()
-        options = mp_vision.HandLandmarkerOptions(
-            base_options=BaseOptions(model_asset_path=str(model_path)),
-            running_mode=mp_vision.RunningMode.IMAGE,
-            num_hands=1,
-            min_hand_detection_confidence=0.65,
-            min_hand_presence_confidence=0.6,
-            min_tracking_confidence=0.6,
+        hand_model = _ensure_model(MODEL_PATH, MODEL_URL)
+        pose_model = _ensure_model(POSE_MODEL_PATH, POSE_MODEL_URL)
+        self._landmarker = mp_vision.HandLandmarker.create_from_options(
+            mp_vision.HandLandmarkerOptions(
+                base_options=BaseOptions(model_asset_path=str(hand_model)),
+                running_mode=mp_vision.RunningMode.IMAGE,
+                num_hands=1,
+                min_hand_detection_confidence=0.35,
+                min_hand_presence_confidence=0.35,
+                min_tracking_confidence=0.35,
+            )
         )
-        self._landmarker = mp_vision.HandLandmarker.create_from_options(options)
+        self._pose = mp_vision.PoseLandmarker.create_from_options(
+            mp_vision.PoseLandmarkerOptions(
+                base_options=BaseOptions(model_asset_path=str(pose_model)),
+                running_mode=mp_vision.RunningMode.IMAGE,
+                num_poses=1,
+                min_pose_detection_confidence=0.4,
+                min_pose_presence_confidence=0.4,
+                min_tracking_confidence=0.4,
+            )
+        )
         self.zones: list[DeviceZone] = []
         self.wake_hold_sec: float = 0.40
         self.cooldown_sec: float = 1.20
@@ -147,40 +161,67 @@ class SpatialVisionEngine:
         hit_entity: Optional[str] = None
         hit_point: Optional[tuple[float, float]] = None
         is_pinching = False
+        ray_origin: Optional[tuple[float, float]] = None
+        ray_tip: Optional[tuple[float, float]] = None
 
         if results.hand_landmarks:
             lm = results.hand_landmarks[0]
-            mcp = lm[5]
-            tip = lm[8]
-            thumb = lm[4]
+            ray_origin = (lm[5].x, lm[5].y)
+            ray_tip = (lm[8].x, lm[8].y)
+            scale = max(((lm[9].x - lm[0].x) ** 2 + (lm[9].y - lm[0].y) ** 2) ** 0.5, 0.05)
+            pinch_dist = ((lm[4].x - lm[8].x) ** 2 + (lm[4].y - lm[8].y) ** 2) ** 0.5 / scale
+            is_pinching = pinch_dist < 0.35
+        else:
+            # Across-the-room fallback: PoseLandmarker finds raised arm, then crops hand for pinch
+            pose_res = self._pose.detect(mp_image)
+            if pose_res.pose_landmarks:
+                plm = pose_res.pose_landmarks[0]
+                # Pick whichever wrist (15=left, 16=right) is higher (smaller y) and visible
+                candidates = [(13, 15, 19), (14, 16, 20)]  # (elbow, wrist, index)
+                best_arm = min(candidates, key=lambda idx: plm[idx[1]].y)
+                elbow, wrist, idx_pt = plm[best_arm[0]], plm[best_arm[1]], plm[best_arm[2]]
+                if wrist.visibility > 0.35 and elbow.visibility > 0.35:
+                    ray_origin = (elbow.x, elbow.y)
+                    ray_tip = (idx_pt.x if idx_pt.visibility > 0.35 else wrist.x, idx_pt.y if idx_pt.visibility > 0.35 else wrist.y)
 
-            dx = tip.x - mcp.x
-            dy = tip.y - mcp.y
+                    # Zoomed crop around hand to detect pinch at distance
+                    cx, cy = int(ray_tip[0] * w), int(ray_tip[1] * h)
+                    half = max(60, int(min(h, w) * 0.12))
+                    x1, y1 = max(0, cx - half), max(0, cy - half)
+                    x2, y2 = min(w, cx + half), min(h, cy + half)
+                    if x2 - x1 > 20 and y2 - y1 > 20:
+                        crop = cv2.resize(rgb[y1:y2, x1:x2], (256, 256))
+                        crop_res = self._landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=crop))
+                        if crop_res.hand_landmarks:
+                            hlm = crop_res.hand_landmarks[0]
+                            scale = max(((hlm[9].x - hlm[0].x) ** 2 + (hlm[9].y - hlm[0].y) ** 2) ** 0.5, 0.05)
+                            pinch_dist = ((hlm[4].x - hlm[8].x) ** 2 + (hlm[4].y - hlm[8].y) ** 2) ** 0.5 / scale
+                            is_pinching = pinch_dist < 0.38
+
+        if ray_origin and ray_tip:
+            dx = ray_tip[0] - ray_origin[0]
+            dy = ray_tip[1] - ray_origin[1]
             norm = (dx * dx + dy * dy) ** 0.5
             ux, uy = (dx / norm, dy / norm) if norm > 1e-5 else (0.0, -1.0)
 
-            scale = max(((lm[9].x - lm[0].x) ** 2 + (lm[9].y - lm[0].y) ** 2) ** 0.5, 0.05)
-            pinch_dist = ((thumb.x - tip.x) ** 2 + (thumb.y - tip.y) ** 2) ** 0.5 / scale
-            is_pinching = pinch_dist < 0.35
-
             best_dist = 999.0
             for z in self.zones:
-                pt = ray_intersects_polygon(tip.x, tip.y, ux, uy, z)
+                pt = ray_intersects_polygon(ray_tip[0], ray_tip[1], ux, uy, z)
                 if pt is not None:
-                    d = ((pt[0] - tip.x) ** 2 + (pt[1] - tip.y) ** 2) ** 0.5
+                    d = ((pt[0] - ray_tip[0]) ** 2 + (pt[1] - ray_tip[1]) ** 2) ** 0.5
                     if d < best_dist:
                         best_dist = d
                         hit_entity = z.entity_id
                         hit_point = pt
 
-            p0 = (int(mcp.x * w), int(mcp.y * h))
+            p0 = (int(ray_origin[0] * w), int(ray_origin[1] * h))
             p1 = (
-                int((hit_point[0] if hit_point else tip.x + ux * 0.6) * w),
-                int((hit_point[1] if hit_point else tip.y + uy * 0.6) * h),
+                int((hit_point[0] if hit_point else ray_tip[0] + ux * 0.6) * w),
+                int((hit_point[1] if hit_point else ray_tip[1] + uy * 0.6) * h),
             )
             ray_color = (80, 230, 140) if hit_entity else (255, 180, 60)
             cv2.line(frame, p0, p1, ray_color, 3, cv2.LINE_AA)
-            cv2.circle(frame, (int(tip.x * w), int(tip.y * h)), 7, (255, 255, 255), -1)
+            cv2.circle(frame, (int(ray_tip[0] * w), int(ray_tip[1] * h)), 7, (255, 255, 255), -1)
             if hit_point:
                 cv2.circle(frame, p1, 10, (80, 230, 140), 2)
 
