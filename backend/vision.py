@@ -132,11 +132,16 @@ class SpatialVisionEngine:
         self.zones: list[DeviceZone] = []
         self.wake_hold_sec: float = 0.40
         self.cooldown_sec: float = 1.20
+        self.dropout_grace_sec: float = 0.25
+        self.ema_alpha: float = 0.45
 
         self._hover_entity: Optional[str] = None
         self._hover_started_at: float = 0.0
         self._last_trigger_at: float = 0.0
         self._was_pinching: bool = False
+        self._smooth_origin: Optional[tuple[float, float]] = None
+        self._smooth_tip: Optional[tuple[float, float]] = None
+        self._last_seen_at: float = 0.0
 
         self.status: dict[str, Any] = {
             "hand_detected": False,
@@ -206,29 +211,52 @@ class SpatialVisionEngine:
                             is_pinching = pinch_dist < 0.38
 
         if ray_origin and ray_tip:
-            dx = ray_tip[0] - ray_origin[0]
-            dy = ray_tip[1] - ray_origin[1]
+            # Smooth ray endpoints with EMA to eliminate jitter at distance
+            if self._smooth_origin is None or (now - self._last_seen_at) > self.dropout_grace_sec:
+                self._smooth_origin = ray_origin
+                self._smooth_tip = ray_tip
+            else:
+                a = self.ema_alpha
+                self._smooth_origin = (
+                    a * ray_origin[0] + (1 - a) * self._smooth_origin[0],
+                    a * ray_origin[1] + (1 - a) * self._smooth_origin[1],
+                )
+                self._smooth_tip = (
+                    a * ray_tip[0] + (1 - a) * self._smooth_tip[0],
+                    a * ray_tip[1] + (1 - a) * self._smooth_tip[1],
+                )
+            self._last_seen_at = now
+        elif (now - self._last_seen_at) <= self.dropout_grace_sec and self._smooth_origin and self._smooth_tip:
+            # Hold last ray briefly across 1-4 frame MediaPipe dropouts
+            ray_origin = self._smooth_origin
+            ray_tip = self._smooth_tip
+
+        if ray_origin and ray_tip:
+            s_origin = self._smooth_origin or ray_origin
+            s_tip = self._smooth_tip or ray_tip
+            dx = s_tip[0] - s_origin[0]
+            dy = s_tip[1] - s_origin[1]
             norm = (dx * dx + dy * dy) ** 0.5
             ux, uy = (dx / norm, dy / norm) if norm > 1e-5 else (0.0, -1.0)
 
             best_dist = 999.0
             for z in self.zones:
-                pt = ray_intersects_polygon(ray_tip[0], ray_tip[1], ux, uy, z)
+                pt = ray_intersects_polygon(s_tip[0], s_tip[1], ux, uy, z)
                 if pt is not None:
-                    d = ((pt[0] - ray_tip[0]) ** 2 + (pt[1] - ray_tip[1]) ** 2) ** 0.5
+                    d = ((pt[0] - s_tip[0]) ** 2 + (pt[1] - s_tip[1]) ** 2) ** 0.5
                     if d < best_dist:
                         best_dist = d
                         hit_entity = z.entity_id
                         hit_point = pt
 
-            p0 = (int(ray_origin[0] * w), int(ray_origin[1] * h))
+            p0 = (int(s_origin[0] * w), int(s_origin[1] * h))
             p1 = (
-                int((hit_point[0] if hit_point else ray_tip[0] + ux * 0.6) * w),
-                int((hit_point[1] if hit_point else ray_tip[1] + uy * 0.6) * h),
+                int((hit_point[0] if hit_point else s_tip[0] + ux * 0.6) * w),
+                int((hit_point[1] if hit_point else s_tip[1] + uy * 0.6) * h),
             )
             ray_color = (80, 230, 140) if hit_entity else (255, 180, 60)
             cv2.line(frame, p0, p1, ray_color, 3, cv2.LINE_AA)
-            cv2.circle(frame, (int(ray_tip[0] * w), int(ray_tip[1] * h)), 7, (255, 255, 255), -1)
+            cv2.circle(frame, (int(s_tip[0] * w), int(s_tip[1] * h)), 7, (255, 255, 255), -1)
             if hit_point:
                 cv2.circle(frame, p1, 10, (80, 230, 140), 2)
 
