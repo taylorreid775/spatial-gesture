@@ -22,6 +22,7 @@ MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/han
 POSE_MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "pose_landmarker_full.task"
 POSE_MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task"
 CLF_PATH = Path(__file__).resolve().parent.parent / "models" / "gesture_clf.joblib"
+HAND_POINT_CLF_PATH = Path(__file__).resolve().parent.parent / "models" / "hand_pointing_clf.joblib"
 
 
 def _ensure_model(path: Path = MODEL_PATH, url: str = MODEL_URL) -> Path:
@@ -154,6 +155,7 @@ class SpatialVisionEngine:
         # Rolling 15s buffer of 2D + 3D landmarks for scikit-learn dataset export
         self.landmark_buffer: deque[dict[str, Any]] = deque(maxlen=300)
         self._gesture_clf = joblib.load(CLF_PATH) if CLF_PATH.exists() else None
+        self._hand_pointing_clf = joblib.load(HAND_POINT_CLF_PATH) if HAND_POINT_CLF_PATH.exists() else None
 
         self._hover_entity: Optional[str] = None
         self._hover_started_at: float = 0.0
@@ -206,9 +208,19 @@ class SpatialVisionEngine:
         hit_entity: Optional[str] = None
         hit_point: Optional[tuple[float, float]] = None
         is_fist = False
+        is_pointing_pose = True
         ray_origin: Optional[tuple[float, float]] = None
         ray_tip: Optional[tuple[float, float]] = None
         active_shoulder_y: float = 0.5
+
+        def _hand_pointing_prob(hlm: Any) -> float:
+            if self._hand_pointing_clf is None:
+                return 1.0
+            wx, wy = hlm[0].x, hlm[0].y
+            dists = np.array([((pt.x - wx) ** 2 + (pt.y - wy) ** 2) ** 0.5 for pt in hlm], dtype=np.float32)
+            max_d = float(np.max(dists)) or 1e-5
+            feats = (dists / max_d).reshape(1, -1)
+            return float(self._hand_pointing_clf.predict_proba(feats)[0][1])
 
         def _detect_fist(hlm: Any) -> bool:
             # Closed fist: index, middle, ring, pinky tips are closer to wrist (0) than their MCP knuckles
@@ -226,6 +238,7 @@ class SpatialVisionEngine:
             ray_origin = (lm[5].x, lm[5].y)
             ray_tip = (lm[8].x, lm[8].y)
             is_fist = _detect_fist(lm)
+            is_pointing_pose = _hand_pointing_prob(lm) >= 0.50
         else:
             # Across-the-room fallback: PoseLandmarker finds raised arm, then crops hand for finger ray & fist
             pose_res = self._pose.detect(mp_image)
@@ -281,6 +294,7 @@ class SpatialVisionEngine:
                             ray_origin = ((x1 + hlm[5].x * cw) / w, (y1 + hlm[5].y * ch) / h)
                             ray_tip = ((x1 + hlm[8].x * cw) / w, (y1 + hlm[8].y * ch) / h)
                             is_fist = _detect_fist(hlm)
+                            is_pointing_pose = _hand_pointing_prob(hlm) >= 0.50
 
         if ray_origin and ray_tip:
             # Smooth ray endpoints with EMA to eliminate jitter at distance
@@ -336,6 +350,8 @@ class SpatialVisionEngine:
 
             # 1) If not locked yet, aim at a zone for `wake_hold_sec` (0.30s) to lock on
             if self._locked_entity is None:
+                if not is_pointing_pose:
+                    hit_entity = None
                 if hit_entity != self._hover_entity:
                     self._hover_entity = hit_entity
                     self._hover_started_at = now
