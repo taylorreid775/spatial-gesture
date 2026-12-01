@@ -14,7 +14,7 @@ import mediapipe as mp
 import numpy as np
 from mediapipe.tasks.python import BaseOptions
 from mediapipe.tasks.python import vision as mp_vision
-from rtmlib import Body, PoseTracker
+from rtmlib import Body
 
 from .features import extract_sequence_features
 
@@ -122,10 +122,8 @@ class SpatialVisionEngine:
                 min_tracking_confidence=0.35,
             )
         )
-        # RTMPose COCO-trained multi-person tracker (~39ms avg on CPU, handles steep overhead CCTV angles)
-        self._pose_tracker = PoseTracker(
-            Body,
-            det_frequency=5,
+        # Stateless RTMPose Body (~50ms = 20 FPS on 640px CPU; avoids PoseTracker empty-room wedge bug)
+        self._pose_body = Body(
             mode="lightweight",
             backend="onnxruntime",
             device="cpu",
@@ -176,11 +174,11 @@ class SpatialVisionEngine:
         get_level: Optional[Callable[[str], int]] = None,
     ) -> np.ndarray:
         h, w = frame.shape[:2]
-        infer_scale = min(1.0, 960.0 / max(w, 1))
+        infer_scale = min(1.0, 640.0 / max(w, 1))
         small = cv2.resize(frame, (int(w * infer_scale), int(h * infer_scale))) if infer_scale < 1.0 else frame
         sh_h, sh_w = small.shape[:2]
 
-        kpts_all, scores_all = self._pose_tracker(small)
+        kpts_all, scores_all = self._pose_body(small)
         now = time.monotonic()
 
         hit_entity: Optional[str] = None
