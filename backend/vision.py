@@ -163,6 +163,7 @@ class SpatialVisionEngine:
         self._locked_name: str = ""
         self._lock_start_y: float = 0.0
         self._lock_start_x: float = 0.0
+        self._lock_shoulder_y: float = 0.5
         self._lock_started_at: float = 0.0
         self._drag_started: bool = False
         self._drag_base_level: int = 50
@@ -202,6 +203,7 @@ class SpatialVisionEngine:
         is_fist = False
         ray_origin: Optional[tuple[float, float]] = None
         ray_tip: Optional[tuple[float, float]] = None
+        active_shoulder_y: float = 0.5
 
         def _detect_fist(hlm: Any) -> bool:
             # Closed fist: index, middle, ring, pinky tips are closer to wrist (0) than their MCP knuckles
@@ -252,8 +254,9 @@ class SpatialVisionEngine:
                 best_arm = min(candidates, key=lambda idx: plm[idx[2]].y)
                 shoulder, elbow, wrist = plm[best_arm[0]], plm[best_arm[1]], plm[best_arm[2]]
                 # Require intentional raised/extended arm so walking past with arms down never triggers
-                arm_raised = wrist.y <= shoulder.y + 0.14
+                arm_raised = wrist.y <= shoulder.y + 0.10
                 if wrist.visibility > 0.25 and elbow.visibility > 0.25 and arm_raised:
+                    active_shoulder_y = shoulder.y
                     ray_origin = (elbow.x, elbow.y)
                     ray_tip = (wrist.x, wrist.y)
 
@@ -340,6 +343,7 @@ class SpatialVisionEngine:
                     self._locked_name = matched
                     self._lock_start_x = cur_x
                     self._lock_start_y = cur_y
+                    self._lock_shoulder_y = active_shoulder_y
                     self._lock_started_at = now
                     self._drag_started = False
                     self._last_drag_emit_at = 0.0
@@ -368,20 +372,33 @@ class SpatialVisionEngine:
                 if lock_elapsed < 0.18:
                     self._lock_start_y = cur_y
                     self._lock_start_x = cur_x
+                    self._lock_shoulder_y = active_shoulder_y
                 # Sideways pull cancels lock cleanly
                 elif dx_abs > 0.22:
                     self._locked_entity = None
                     self._hover_entity = None
-                # Deliberate UP/DOWN movement -> open_cover/turn_on (UP) or close_cover/turn_off (DOWN)
-                elif abs(dy) >= 0.095:
+                # Swipe UP -> turn_on (0.055 works cleanly at 5m in 0.5x wide-angle)
+                elif dy >= 0.055:
                     entity = self._locked_entity
-                    act = "turn_on" if dy > 0 else "turn_off"
                     self._locked_entity = None
                     self._hover_entity = None
                     self._last_trigger_at = now
-                    self.status["last_triggered"] = {"entity_id": entity, "action": act, "at": time.time()}
+                    self.status["last_triggered"] = {"entity_id": entity, "action": "turn_on", "at": time.time()}
                     if on_action:
-                        on_action(entity, act, None)
+                        on_action(entity, "turn_on", None)
+                # Swipe DOWN -> turn_off ONLY if it's a deliberate gesture (not slowly dropping arm below shoulder)
+                elif dy <= -0.055 and (cur_y <= self._lock_shoulder_y + 0.06 or lock_elapsed < 0.70):
+                    entity = self._locked_entity
+                    self._locked_entity = None
+                    self._hover_entity = None
+                    self._last_trigger_at = now
+                    self.status["last_triggered"] = {"entity_id": entity, "action": "turn_off", "at": time.time()}
+                    if on_action:
+                        on_action(entity, "turn_off", None)
+                # Slowly dropping arm below shoulder -> disarm cleanly without firing turn_off
+                elif cur_y > self._lock_shoulder_y + 0.07:
+                    self._locked_entity = None
+                    self._hover_entity = None
                 # Fist gesture -> toggle ONLY for non-cover devices (lights/fans); covers use Up/Down
                 elif not self._locked_entity.startswith("cover.") and is_fist and not self._was_fist and lock_elapsed > 0.20:
                     entity = self._locked_entity
