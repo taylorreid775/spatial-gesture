@@ -60,6 +60,7 @@ class CameraStream:
             self._cap = None
 
     def _reader_loop(self) -> None:
+        fail_count = 0
         while self._running:
             if self._cap is None or not self._cap.isOpened():
                 self._cap = self._open_capture()
@@ -68,13 +69,23 @@ class CameraStream:
                     time.sleep(1.5)
                     continue
                 self.last_error = None
+                fail_count = 0
 
             ok, frame = self._cap.read()
             if ok and frame is not None:
+                fail_count = 0
                 with self._lock:
                     self._frame = frame
             else:
-                time.sleep(0.05)
+                fail_count += 1
+                if fail_count >= 30:
+                    self.last_error = f"Camera stream lost ({self.source}), reconnecting..."
+                    self._cap.release()
+                    self._cap = None
+                    fail_count = 0
+                    time.sleep(1.0)
+                else:
+                    time.sleep(0.05)
 
     def get_frame(self) -> Optional[np.ndarray]:
         with self._lock:

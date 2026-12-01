@@ -270,3 +270,78 @@ async def auto_calibrate_light(
         y2=min(1.0, round((y + bh) / h + pad_y, 4)),
         source="auto-calibrated",
     )
+
+
+async def auto_calibrate_cover(
+    get_frame: Callable[[], Optional[np.ndarray]],
+    get_state: Callable[[str], Any],
+    call_service: Callable[[str, str], Any],
+    entity_id: str,
+    name: str,
+) -> Optional[DeviceZone]:
+    """Jog a blind/cover briefly (~1.6s), measure pixel motion, stop, and jog back."""
+    state = await get_state(entity_id)
+    first_dir = "turn_on" if state == "closed" else "turn_off"
+    return_dir = "turn_off" if first_dir == "turn_on" else "turn_on"
+
+    baseline = get_frame()
+    if baseline is None:
+        return None
+    prev_gray = cv2.GaussianBlur(cv2.cvtColor(baseline, cv2.COLOR_BGR2GRAY), (7, 7), 0).astype(np.float32)
+    motion_accum = np.zeros_like(prev_gray)
+
+    # Jog briefly in first direction while accumulating frame-to-frame motion
+    await call_service(entity_id, first_dir)
+    for _ in range(16):
+        await asyncio.sleep(0.1)
+        f = get_frame()
+        if f is None:
+            continue
+        gray = cv2.GaussianBlur(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), (7, 7), 0).astype(np.float32)
+        motion_accum += cv2.absdiff(gray, prev_gray)
+        prev_gray = gray
+    await call_service(entity_id, "stop_cover")
+
+    # Jog back to approximate starting position
+    await asyncio.sleep(0.25)
+    await call_service(entity_id, return_dir)
+    await asyncio.sleep(1.6)
+    await call_service(entity_id, "stop_cover")
+
+    max_val = float(np.max(motion_accum))
+    if max_val < 25.0:
+        return DeviceZone(
+            entity_id=entity_id,
+            name=name,
+            x1=0.25,
+            y1=0.15,
+            x2=0.55,
+            y2=0.65,
+            source="auto-fallback",
+        )
+
+    # Keep top 40% of motion energy so minor camera jitter is ignored
+    thresh = (motion_accum >= max_val * 0.40).astype(np.uint8) * 255
+    kernel = np.ones((15, 15), np.uint8)
+    thresh = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel)
+
+    contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+
+    largest = max(contours, key=cv2.contourArea)
+    x, y, bw, bh = cv2.boundingRect(largest)
+    h, w = motion_accum.shape[:2]
+
+    pad_x = max(0.02, (bw / w) * 0.10)
+    pad_y = max(0.02, (bh / h) * 0.10)
+
+    return DeviceZone(
+        entity_id=entity_id,
+        name=name,
+        x1=max(0.0, round(x / w - pad_x, 4)),
+        y1=max(0.0, round(y / h - pad_y, 4)),
+        x2=min(1.0, round((x + bw) / w + pad_x, 4)),
+        y2=min(1.0, round((y + bh) / h + pad_y, 4)),
+        source="auto-motion",
+    )

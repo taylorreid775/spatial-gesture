@@ -48,17 +48,29 @@ class HomeAssistantClient:
         for item in states:
             eid = item.get("entity_id", "")
             domain = eid.split(".")[0] if "." in eid else ""
-            if domain in {"light", "cover", "fan", "switch"}:
-                attrs = item.get("attributes", {})
-                devices.append({
-                    "entity_id": eid,
-                    "name": attrs.get("friendly_name", eid),
-                    "domain": domain,
-                    "area": attrs.get("area_id", "Unassigned"),
-                    "state": item.get("state", "unknown"),
-                })
+            if domain not in {"light", "cover", "fan", "switch"}:
+                continue
+            # Skip noisy utility switches (AdGuard, Echo Do Not Disturb, etc.)
+            if domain == "switch" and any(k in eid for k in ("adguard", "echo_dot", "do_not_disturb", "repeat", "shuffle")):
+                continue
+            attrs = item.get("attributes", {})
+            devices.append({
+                "entity_id": eid,
+                "name": attrs.get("friendly_name", eid),
+                "domain": domain,
+                "area": attrs.get("area_id", "Room"),
+                "state": item.get("state", "unknown"),
+            })
         devices.sort(key=lambda d: (d["domain"], d["name"]))
         return devices
+
+    async def get_state(self, entity_id: str) -> str:
+        if self.is_demo:
+            return self._demo_states.get(entity_id, "off")
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(f"{self.base_url}/api/states/{entity_id}", headers=self._headers())
+            resp.raise_for_status()
+            return resp.json().get("state", "unknown")
 
     async def call_service(self, entity_id: str, action: str) -> dict[str, Any]:
         """Execute turn_on, turn_off, or toggle on an entity."""
@@ -80,6 +92,8 @@ class HomeAssistantClient:
                 service = "open_cover"
             elif action == "turn_off":
                 service = "close_cover"
+            elif action in {"stop", "stop_cover"}:
+                service = "stop_cover"
             elif action == "toggle":
                 service = "toggle"
 

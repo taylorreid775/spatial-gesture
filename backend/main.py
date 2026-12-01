@@ -17,7 +17,7 @@ from pydantic import BaseModel
 
 from .camera import CameraStream
 from .ha_client import HomeAssistantClient
-from .vision import DeviceZone, SpatialVisionEngine, auto_calibrate_light
+from .vision import DeviceZone, SpatialVisionEngine, auto_calibrate_cover, auto_calibrate_light
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
@@ -139,12 +139,21 @@ async def get_ha_devices() -> dict[str, Any]:
 
 @app.post("/api/calibrate/{entity_id}")
 async def calibrate_device(entity_id: str, name: str = "") -> dict[str, Any]:
-    zone = await auto_calibrate_light(
-        camera.get_frame,
-        ha_client.call_service,
-        entity_id,
-        name or entity_id,
-    )
+    if entity_id.startswith("cover."):
+        zone = await auto_calibrate_cover(
+            camera.get_frame,
+            ha_client.get_state,
+            ha_client.call_service,
+            entity_id,
+            name or entity_id,
+        )
+    else:
+        zone = await auto_calibrate_light(
+            camera.get_frame,
+            ha_client.call_service,
+            entity_id,
+            name or entity_id,
+        )
     if zone is None:
         raise HTTPException(status_code=400, detail="Calibration failed: no camera frames available.")
 
