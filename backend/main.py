@@ -34,7 +34,23 @@ _main_loop: asyncio.AbstractEventLoop | None = None
 def load_zones() -> None:
     if ZONES_PATH.exists():
         raw = json.loads(ZONES_PATH.read_text())
-        vision.zones = [DeviceZone(**item) for item in raw]
+        loaded: list[DeviceZone] = []
+        for item in raw:
+            if "points" in item:
+                loaded.append(DeviceZone(**item))
+            elif "x1" in item:
+                loaded.append(
+                    DeviceZone.from_rect(
+                        item["entity_id"],
+                        item["name"],
+                        item["x1"],
+                        item["y1"],
+                        item["x2"],
+                        item["y2"],
+                        item.get("source", "manual"),
+                    )
+                )
+        vision.zones = loaded
 
 
 def save_zones() -> None:
@@ -62,10 +78,7 @@ app = FastAPI(title="Spatial Gesture Studio", lifespan=lifespan)
 class ZonePayload(BaseModel):
     entity_id: str
     name: str
-    x1: float
-    y1: float
-    x2: float
-    y2: float
+    points: list[list[float]]
     source: str = "manual"
 
 
@@ -142,7 +155,8 @@ async def calibrate_device(entity_id: str, name: str = "") -> dict[str, Any]:
     if entity_id.startswith("cover."):
         zone = await auto_calibrate_cover(
             camera.get_frame,
-            ha_client.get_state,
+            ha_client.get_state_info,
+            ha_client.set_cover_position,
             ha_client.call_service,
             entity_id,
             name or entity_id,

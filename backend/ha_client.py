@@ -64,13 +64,29 @@ class HomeAssistantClient:
         devices.sort(key=lambda d: (d["domain"], d["name"]))
         return devices
 
-    async def get_state(self, entity_id: str) -> str:
+    async def get_state_info(self, entity_id: str) -> dict[str, Any]:
         if self.is_demo:
-            return self._demo_states.get(entity_id, "off")
+            return {"state": self._demo_states.get(entity_id, "off"), "position": None}
         async with httpx.AsyncClient(timeout=5.0) as client:
             resp = await client.get(f"{self.base_url}/api/states/{entity_id}", headers=self._headers())
             resp.raise_for_status()
-            return resp.json().get("state", "unknown")
+            data = resp.json()
+            return {
+                "state": data.get("state", "unknown"),
+                "position": data.get("attributes", {}).get("current_position"),
+            }
+
+    async def set_cover_position(self, entity_id: str, position: int) -> dict[str, Any]:
+        if self.is_demo:
+            return {"demo": True, "entity_id": entity_id, "position": position}
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.post(
+                f"{self.base_url}/api/services/cover/set_cover_position",
+                headers=self._headers(),
+                json={"entity_id": entity_id, "position": position},
+            )
+            resp.raise_for_status()
+            return {"demo": False, "entity_id": entity_id, "position": position}
 
     async def call_service(self, entity_id: str, action: str) -> dict[str, Any]:
         """Execute turn_on, turn_off, or toggle on an entity."""
