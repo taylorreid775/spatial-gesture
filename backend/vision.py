@@ -248,12 +248,13 @@ class SpatialVisionEngine:
                 # Support multiple people in the room: draw all skeletons and pick the most raised arm
                 best_choice = None  # (wrist.y, plm, pwlm, shoulder, elbow, wrist)
                 for p_idx, plm in enumerate(pose_res.pose_landmarks):
-                    # Require a real torso (both shoulders + at least one hip visible) to reject chair/furniture ghosts
-                    torso_ok = (
-                        plm[11].visibility > 0.45
-                        and plm[12].visibility > 0.45
-                        and max(plm[23].visibility, plm[24].visibility) > 0.40
-                    )
+                    # Side-profile safe torso check: at least ONE shoulder + ONE hip clearly visible,
+                    # plus realistic torso span (>10% frame height) to reject armchair ghosts.
+                    sh_vis = max(plm[11].visibility, plm[12].visibility)
+                    hip_vis = max(plm[23].visibility, plm[24].visibility)
+                    sh_y = plm[11].y if plm[11].visibility >= plm[12].visibility else plm[12].y
+                    hip_y = plm[23].y if plm[23].visibility >= plm[24].visibility else plm[24].y
+                    torso_ok = sh_vis > 0.55 and hip_vis > 0.45 and (hip_y - sh_y) > 0.08
                     if not torso_ok:
                         continue
                     pwlm = pose_res.pose_world_landmarks[p_idx] if pose_res.pose_world_landmarks and p_idx < len(pose_res.pose_world_landmarks) else None
@@ -290,10 +291,13 @@ class SpatialVisionEngine:
                     ray_origin = (elbow.x, elbow.y)
                     ray_tip = (wrist.x, wrist.y)
 
-                    fwd_x = wrist.x + (wrist.x - elbow.x) * 0.35
-                    fwd_y = wrist.y + (wrist.y - elbow.y) * 0.35
+                    arm_dx = wrist.x - elbow.x
+                    arm_dy = wrist.y - elbow.y
+                    arm_len = (arm_dx * arm_dx + arm_dy * arm_dy) ** 0.5
+                    fwd_x = wrist.x + arm_dx * 0.45
+                    fwd_y = wrist.y + arm_dy * 0.45
                     cx, cy = int(fwd_x * w), int(fwd_y * h)
-                    half = max(72, int(min(h, w) * 0.13))
+                    half = max(56, int(min(h, w) * 0.09))
                     x1, y1 = max(0, cx - half), max(0, cy - half)
                     x2, y2 = min(w, cx + half), min(h, cy + half)
                     if x2 - x1 > 20 and y2 - y1 > 20:
@@ -302,12 +306,19 @@ class SpatialVisionEngine:
                         if crop_res.hand_landmarks:
                             hlm = crop_res.hand_landmarks[0]
                             cw, ch = (x2 - x1), (y2 - y1)
-                            ray_origin = ((x1 + hlm[5].x * cw) / w, (y1 + hlm[5].y * ch) / h)
-                            ray_tip = ((x1 + hlm[8].x * cw) / w, (y1 + hlm[8].y * ch) / h)
-                            is_fist = _detect_fist(hlm)
-                            pointing_prob = _hand_pointing_prob(hlm)
-                            # Log score on screen, but don't hard-block distant 5m crops where Zenodo webcam model under-scores
-                            is_pointing_pose = True
+                            cand_origin = ((x1 + hlm[5].x * cw) / w, (y1 + hlm[5].y * ch) / h)
+                            cand_tip = ((x1 + hlm[8].x * cw) / w, (y1 + hlm[8].y * ch) / h)
+                            h_dx = cand_tip[0] - cand_origin[0]
+                            h_dy = cand_tip[1] - cand_origin[1]
+                            h_len = (h_dx * h_dx + h_dy * h_dy) ** 0.5
+                            # Reject crop hallucinations (e.g. hair/head) that point backwards against the forearm!
+                            cos_sim = ((arm_dx * h_dx + arm_dy * h_dy) / (arm_len * h_len)) if (arm_len > 1e-5 and h_len > 1e-5) else 1.0
+                            if cos_sim > 0.15:
+                                ray_origin = cand_origin
+                                ray_tip = cand_tip
+                                is_fist = _detect_fist(hlm)
+                                pointing_prob = _hand_pointing_prob(hlm)
+                                is_pointing_pose = pointing_prob >= 0.50
 
         if ray_origin and ray_tip:
             # Smooth ray endpoints with EMA to eliminate jitter at distance
