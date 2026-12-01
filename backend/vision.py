@@ -122,9 +122,12 @@ class SpatialVisionEngine:
                 min_tracking_confidence=0.35,
             )
         )
-        # Stateless RTMPose Body (~50ms = 20 FPS on 640px CPU; avoids PoseTracker empty-room wedge bug)
+        # Hybrid RTMPose: fast yolox_tiny detector + accurate rtmpose-m pose (~61ms on CPU, avoids PoseTracker wedge)
         self._pose_body = Body(
-            mode="lightweight",
+            det="https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/yolox_tiny_8xb8-300e_humanart-6f3252f9.zip",
+            det_input_size=(416, 416),
+            pose="https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-m_simcc-body7_pt-body7_420e-256x192-e48f03d0_20230504.zip",
+            pose_input_size=(192, 256),
             backend="onnxruntime",
             device="cpu",
         )
