@@ -141,9 +141,9 @@ class SpatialVisionEngine:
                 base_options=BaseOptions(model_asset_path=str(pose_model)),
                 running_mode=mp_vision.RunningMode.IMAGE,
                 num_poses=3,
-                min_pose_detection_confidence=0.35,
-                min_pose_presence_confidence=0.35,
-                min_tracking_confidence=0.35,
+                min_pose_detection_confidence=0.55,
+                min_pose_presence_confidence=0.55,
+                min_tracking_confidence=0.50,
             )
         )
         self.zones: list[DeviceZone] = []
@@ -248,6 +248,14 @@ class SpatialVisionEngine:
                 # Support multiple people in the room: draw all skeletons and pick the most raised arm
                 best_choice = None  # (wrist.y, plm, pwlm, shoulder, elbow, wrist)
                 for p_idx, plm in enumerate(pose_res.pose_landmarks):
+                    # Require a real torso (both shoulders + at least one hip visible) to reject chair/furniture ghosts
+                    torso_ok = (
+                        plm[11].visibility > 0.45
+                        and plm[12].visibility > 0.45
+                        and max(plm[23].visibility, plm[24].visibility) > 0.40
+                    )
+                    if not torso_ok:
+                        continue
                     pwlm = pose_res.pose_world_landmarks[p_idx] if pose_res.pose_world_landmarks and p_idx < len(pose_res.pose_world_landmarks) else None
                     for s_i, e_i, w_i in ((11, 13, 15), (12, 14, 16)):
                         s_pt, e_pt, w_pt = plm[s_i], plm[e_i], plm[w_i]
