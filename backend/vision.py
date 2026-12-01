@@ -114,6 +114,17 @@ class SpatialVisionEngine:
                 base_options=BaseOptions(model_asset_path=str(hand_model)),
                 running_mode=mp_vision.RunningMode.IMAGE,
                 num_hands=1,
+                min_hand_detection_confidence=0.60,
+                min_hand_presence_confidence=0.60,
+                min_tracking_confidence=0.55,
+            )
+        )
+        # Lower-threshold detector used ONLY inside a Pose-verified wrist crop
+        self._crop_landmarker = mp_vision.HandLandmarker.create_from_options(
+            mp_vision.HandLandmarkerOptions(
+                base_options=BaseOptions(model_asset_path=str(hand_model)),
+                running_mode=mp_vision.RunningMode.IMAGE,
+                num_hands=1,
                 min_hand_detection_confidence=0.35,
                 min_hand_presence_confidence=0.35,
                 min_tracking_confidence=0.35,
@@ -124,9 +135,9 @@ class SpatialVisionEngine:
                 base_options=BaseOptions(model_asset_path=str(pose_model)),
                 running_mode=mp_vision.RunningMode.IMAGE,
                 num_poses=1,
-                min_pose_detection_confidence=0.4,
-                min_pose_presence_confidence=0.4,
-                min_tracking_confidence=0.4,
+                min_pose_detection_confidence=0.50,
+                min_pose_presence_confidence=0.50,
+                min_tracking_confidence=0.50,
             )
         )
         self.zones: list[DeviceZone] = []
@@ -223,7 +234,7 @@ class SpatialVisionEngine:
                     x2, y2 = min(w, cx + half), min(h, cy + half)
                     if x2 - x1 > 20 and y2 - y1 > 20:
                         crop = cv2.cvtColor(cv2.resize(frame[y1:y2, x1:x2], (256, 256)), cv2.COLOR_BGR2RGB)
-                        crop_res = self._landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=crop))
+                        crop_res = self._crop_landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=crop))
                         if crop_res.hand_landmarks:
                             hlm = crop_res.hand_landmarks[0]
                             cw, ch = (x2 - x1), (y2 - y1)
