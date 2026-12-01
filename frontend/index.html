@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Spatial Gesture Studio</title>
+  <style>
+    :root {
+      --bg: #0e1015;
+      --panel: #161922;
+      --border: #262b38;
+      --text: #eef1f6;
+      --muted: #8b94a8;
+      --accent: #3dadff;
+      --green: #3ecf8e;
+      --amber: #f5b942;
+      --red: #ff6b6b;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: grid;
+      grid-template-columns: 1fr 360px;
+      height: 100vh;
+      overflow: hidden;
+    }
+    .stage-wrap {
+      display: flex;
+      flex-direction: column;
+      padding: 16px;
+      gap: 12px;
+      overflow: hidden;
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 16px;
+    }
+    .brand { font-weight: 700; font-size: 16px; display: flex; align-items: center; gap: 10px; }
+    .pill {
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: #1f2937;
+      color: var(--muted);
+    }
+    .pill.live { background: rgba(62, 207, 142, 0.15); color: var(--green); }
+    .cam-controls { display: flex; gap: 8px; align-items: center; }
+    input[type="text"] {
+      background: #0e1015;
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 6px 10px;
+      border-radius: 8px;
+      font-size: 13px;
+      width: 240px;
+    }
+    button {
+      background: #232836;
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 6px 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: var(--accent); color: #081018; border-color: var(--accent); font-weight: 600; }
+    button.danger { color: var(--red); }
+    .viewport {
+      position: relative;
+      flex: 1;
+      background: #07080b;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .video-box {
+      position: relative;
+      max-width: 100%;
+      max-height: 100%;
+      aspect-ratio: 16 / 9;
+    }
+    #stream {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+      user-select: none;
+      pointer-events: none;
+    }
+    #overlay {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      cursor: crosshair;
+    }
+    .sidebar {
+      background: var(--panel);
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      padding: 16px;
+      gap: 16px;
+      overflow-y: auto;
+    }
+    .section-title { font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin-bottom: 8px; }
+    .card {
+      background: #10131a;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+    }
+    .device-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .device-row:last-child { border-bottom: none; }
+    .device-name { font-size: 14px; font-weight: 600; }
+    .device-meta { font-size: 12px; color: var(--muted); }
+    .zone-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 10px;
+      background: #161a24;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      margin-bottom: 8px;
+    }
+    .status-line { font-size: 13px; color: var(--muted); line-height: 1.5; }
+    .status-line strong { color: var(--text); }
+  </style>
+</head>
+<body>
+  <div class="stage-wrap">
+    <div class="topbar">
+      <div class="brand">
+        Spatial Gesture Studio
+        <span id="modePill" class="pill">Loading...</span>
+      </div>
+      <div class="cam-controls">
+        <input id="camSource" type="text" placeholder="0 (webcam) or http://phone-ip:8080/video" value="0" />
+        <button onclick="setCameraSource()">Switch Camera</button>
+        <button id="drawBtn" onclick="toggleDrawMode()">+ Draw Zone</button>
+      </div>
+    </div>
+
+    <div class="viewport">
+      <div class="video-box" id="videoBox">
+        <img id="stream" src="/api/stream" alt="Camera Stream" />
+        <svg id="overlay" viewBox="0 0 1000 1000" preserveAspectRatio="none"></svg>
+      </div>
+    </div>
+  </div>
+
+  <aside class="sidebar">
+    <div>
+      <div class="section-title">Live Pointer Status</div>
+      <div class="card status-line" id="statusCard">Waiting for camera...</div>
+    </div>
+
+    <div>
+      <div class="section-title">Room Devices (Auto-Calibrate)</div>
+      <div class="card" id="deviceList">Loading devices...</div>
+    </div>
+
+    <div>
+      <div class="section-title">Active Zones (Drag / Resize on Video)</div>
+      <div id="zoneList"></div>
+    </div>
+  </aside>
+
+  <script>
+    let zones = [];
+    let devices = [];
+    let hoveredEntity = null;
+    let drawMode = false;
+    let dragState = null;
+
+    const overlay = document.getElementById('overlay');
+
+    async function fetchInitial() {
+      const [zRes, dRes] = await Promise.all([fetch('/api/zones'), fetch('/api/ha/devices')]);
+      zones = await zRes.json();
+      const dData = await dRes.json();
+      devices = dData.devices;
+      const pill = document.getElementById('modePill');
+      pill.textContent = dData.demo_mode ? 'Demo Mode (No HA Token)' : 'Home Assistant Live';
+      pill.className = dData.demo_mode ? 'pill' : 'pill live';
+      renderDevices();
+      renderZones();
+    }
+
+    function renderDevices() {
+      const el = document.getElementById('deviceList');
+      el.innerHTML = devices.map(d => `
+        <div class="device-row">
+          <div>
+            <div class="device-name">${d.name}</div>
+            <div class="device-meta">${d.area} • ${d.state}</div>
+          </div>
+          <button class="primary" onclick="calibrate('${d.entity_id}', '${d.name.replace(/'/g, "\\'")}')">Magic Calibrate</button>
+        </div>
+      `).join('');
+    }
+
+    function renderZones() {
+      const list = document.getElementById('zoneList');
+      list.innerHTML = zones.length === 0
+        ? '<div class="card status-line">No zones yet. Click <strong>Magic Calibrate</strong> on a device or <strong>+ Draw Zone</strong>.</div>'
+        : zones.map((z, idx) => `
+          <div class="zone-item">
+            <div>
+              <div class="device-name">${z.name}</div>
+              <div class="device-meta">${z.source}</div>
+            </div>
+            <button class="danger" onclick="deleteZone(${idx})">Delete</button>
+          </div>
+        `).join('');
+
+      overlay.innerHTML = zones.map((z, idx) => {
+        const x = Math.min(z.x1, z.x2) * 1000;
+        const y = Math.min(z.y1, z.y2) * 1000;
+        const w = Math.abs(z.x2 - z.x1) * 1000;
+        const h = Math.abs(z.y2 - z.y1) * 1000;
+        const active = hoveredEntity === z.entity_id;
+        const stroke = active ? '#3ecf8e' : '#3dadff';
+        const fill = active ? 'rgba(62,207,142,0.22)' : 'rgba(61,173,255,0.12)';
+        return `
+          <g data-idx="${idx}">
+            <rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${fill}" stroke="${stroke}" stroke-width="3" rx="8"
+                  onmousedown="startMove(event, ${idx})" style="cursor:move" />
+            <text x="${x + 10}" y="${y + 26}" fill="#ffffff" font-size="22" font-weight="600" style="pointer-events:none">${z.name}</text>
+            <circle cx="${x + w}" cy="${y + h}" r="10" fill="${stroke}" onmousedown="startResize(event, ${idx})" style="cursor:nwse-resize" />
+          </g>
+        `;
+      }).join('');
+    }
+
+    function svgPoint(evt) {
+      const rect = overlay.getBoundingClientRect();
+      return {
+        x: Math.max(0, Math.min(1, (evt.clientX - rect.left) / rect.width)),
+        y: Math.max(0, Math.min(1, (evt.clientY - rect.top) / rect.height)),
+      };
+    }
+
+    function toggleDrawMode() {
+      drawMode = !drawMode;
+      document.getElementById('drawBtn').className = drawMode ? 'primary' : '';
+    }
+
+    overlay.addEventListener('mousedown', (evt) => {
+      if (!drawMode || evt.target !== overlay) return;
+      const pt = svgPoint(evt);
+      const targetDevice = devices[0] || { entity_id: 'light.custom_zone', name: 'Custom Zone' };
+      const idx = zones.length;
+      zones.push({
+        entity_id: targetDevice.entity_id,
+        name: targetDevice.name,
+        x1: pt.x, y1: pt.y, x2: pt.x + 0.05, y2: pt.y + 0.05,
+        source: 'manual',
+      });
+      dragState = { type: 'resize', idx };
+      drawMode = false;
+      document.getElementById('drawBtn').className = '';
+      renderZones();
+    });
+
+    function startMove(evt, idx) {
+      evt.stopPropagation();
+      const pt = svgPoint(evt);
+      dragState = { type: 'move', idx, startPt: pt, orig: { ...zones[idx] } };
+    }
+
+    function startResize(evt, idx) {
+      evt.stopPropagation();
+      dragState = { type: 'resize', idx };
+    }
+
+    window.addEventListener('mousemove', (evt) => {
+      if (!dragState) return;
+      const pt = svgPoint(evt);
+      const z = zones[dragState.idx];
+      if (dragState.type === 'move') {
+        const dx = pt.x - dragState.startPt.x;
+        const dy = pt.y - dragState.startPt.y;
+        z.x1 = Math.max(0, Math.min(1, dragState.orig.x1 + dx));
+        z.y1 = Math.max(0, Math.min(1, dragState.orig.y1 + dy));
+        z.x2 = Math.max(0, Math.min(1, dragState.orig.x2 + dx));
+        z.y2 = Math.max(0, Math.min(1, dragState.orig.y2 + dy));
+      } else if (dragState.type === 'resize') {
+        z.x2 = Math.max(z.x1 + 0.03, pt.x);
+        z.y2 = Math.max(z.y1 + 0.03, pt.y);
+      }
+      renderZones();
+    });
+
+    window.addEventListener('mouseup', async () => {
+      if (!dragState) return;
+      dragState = null;
+      await persistZones();
+    });
+
+    async function persistZones() {
+      await fetch('/api/zones', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(zones),
+      });
+    }
+
+    async function deleteZone(idx) {
+      zones.splice(idx, 1);
+      await persistZones();
+      renderZones();
+    }
+
+    async function calibrate(entityId, name) {
+      const res = await fetch(`/api/calibrate/${encodeURIComponent(entityId)}?name=${encodeURIComponent(name)}`, { method: 'POST' });
+      if (!res.ok) {
+        alert('Calibration failed — make sure a camera stream is active.');
+        return;
+      }
+      const zone = await res.json();
+      zones = zones.filter(z => z.entity_id !== entityId).concat([zone]);
+      renderZones();
+    }
+
+    async function setCameraSource() {
+      const src = document.getElementById('camSource').value;
+      await fetch('/api/camera/source', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: src }),
+      });
+    }
+
+    setInterval(async () => {
+      try {
+        const res = await fetch('/api/status');
+        const data = await res.json();
+        const v = data.vision;
+        if (hoveredEntity !== v.hovered_entity) {
+          hoveredEntity = v.hovered_entity;
+          renderZones();
+        }
+        document.getElementById('statusCard').innerHTML = `
+          Hand: <strong>${v.hand_detected ? 'Detected' : 'None'}</strong><br/>
+          Target: <strong>${v.hovered_entity || '—'}</strong><br/>
+          Wake Hold: <strong>${Math.round(v.wake_progress * 100)}%</strong> • Pinch: <strong>${v.is_pinching ? 'YES' : 'No'}</strong>
+        `;
+      } catch {}
+    }, 200);
+
+    fetchInitial();
+  </script>
+</body>
+</html>

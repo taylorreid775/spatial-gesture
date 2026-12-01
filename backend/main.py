@@ -1,0 +1,159 @@
+"""FastAPI server for Spatial Gesture Studio (Milestone 1)."""
+
+import asyncio
+import json
+import os
+from contextlib import asynccontextmanager
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel
+
+from .camera import CameraStream
+from .ha_client import HomeAssistantClient
+from .vision import DeviceZone, SpatialVisionEngine, auto_calibrate_light
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
+
+ZONES_PATH = BASE_DIR / "zones.json"
+FRONTEND_INDEX = BASE_DIR / "frontend" / "index.html"
+
+camera = CameraStream(os.getenv("CAMERA_SOURCE", "0"))
+ha_client = HomeAssistantClient()
+vision = SpatialVisionEngine()
+_main_loop: asyncio.AbstractEventLoop | None = None
+
+
+def load_zones() -> None:
+    if ZONES_PATH.exists():
+        raw = json.loads(ZONES_PATH.read_text())
+        vision.zones = [DeviceZone(**item) for item in raw]
+
+
+def save_zones() -> None:
+    ZONES_PATH.write_text(json.dumps([asdict(z) for z in vision.zones], indent=2))
+
+
+def _on_gesture_trigger(entity_id: str) -> None:
+    if _main_loop is not None:
+        asyncio.run_coroutine_threadsafe(ha_client.call_service(entity_id, "toggle"), _main_loop)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global _main_loop
+    _main_loop = asyncio.get_running_loop()
+    load_zones()
+    camera.start()
+    yield
+    camera.stop()
+
+
+app = FastAPI(title="Spatial Gesture Studio", lifespan=lifespan)
+
+
+class ZonePayload(BaseModel):
+    entity_id: str
+    name: str
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    source: str = "manual"
+
+
+class CameraSourcePayload(BaseModel):
+    source: str
+
+
+def _placeholder_frame(message: str) -> np.ndarray:
+    img = np.zeros((540, 960, 3), dtype=np.uint8)
+    img[:] = (24, 24, 30)
+    cv2.putText(img, message, (48, 270), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (200, 200, 215), 2, cv2.LINE_AA)
+    return img
+
+
+def _mjpeg_generator():
+    while True:
+        frame = camera.get_frame()
+        if frame is None:
+            frame = _placeholder_frame(camera.last_error or "Waiting for camera frame...")
+        else:
+            frame = vision.process_frame(frame, on_trigger=_on_gesture_trigger)
+
+        ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if ok:
+            yield (
+                b"--frame\r\n"
+                b"Content-Type: image/jpeg\r\n\r\n" + buf.tobytes() + b"\r\n"
+            )
+
+
+@app.get("/")
+async def index():
+    return FileResponse(FRONTEND_INDEX)
+
+
+@app.get("/api/stream")
+async def video_stream():
+    return StreamingResponse(
+        _mjpeg_generator(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+    )
+
+
+@app.get("/api/status")
+async def get_status() -> dict[str, Any]:
+    return {
+        "camera_source": camera.source,
+        "camera_error": camera.last_error,
+        "ha_demo_mode": ha_client.is_demo,
+        "vision": vision.status,
+    }
+
+
+@app.get("/api/zones")
+async def get_zones() -> list[dict[str, Any]]:
+    return [asdict(z) for z in vision.zones]
+
+
+@app.post("/api/zones")
+async def save_all_zones(zones: list[ZonePayload]) -> list[dict[str, Any]]:
+    vision.zones = [DeviceZone(**z.model_dump()) for z in zones]
+    save_zones()
+    return [asdict(z) for z in vision.zones]
+
+
+@app.get("/api/ha/devices")
+async def get_ha_devices() -> dict[str, Any]:
+    devices = await ha_client.list_devices()
+    return {"demo_mode": ha_client.is_demo, "devices": devices}
+
+
+@app.post("/api/calibrate/{entity_id}")
+async def calibrate_device(entity_id: str, name: str = "") -> dict[str, Any]:
+    zone = await auto_calibrate_light(
+        camera.get_frame,
+        ha_client.call_service,
+        entity_id,
+        name or entity_id,
+    )
+    if zone is None:
+        raise HTTPException(status_code=400, detail="Calibration failed: no camera frames available.")
+
+    vision.zones = [z for z in vision.zones if z.entity_id != entity_id] + [zone]
+    save_zones()
+    return asdict(zone)
+
+
+@app.post("/api/camera/source")
+async def set_camera_source(payload: CameraSourcePayload) -> dict[str, Any]:
+    camera.start(payload.source.strip())
+    return {"source": camera.source, "error": camera.last_error}
