@@ -378,8 +378,8 @@
         }
         document.getElementById('statusCard').innerHTML = `
           Hand: <strong>${v.hand_detected ? 'Detected' : 'None'}</strong><br/>
-          Target: <strong>${v.hovered_entity || '—'}</strong><br/>
-          Wake Hold: <strong>${Math.round(v.wake_progress * 100)}%</strong> • Pinch: <strong>${v.is_pinching ? 'YES' : 'No'}</strong>
+          Target: <strong>${v.locked_entity ? 'LOCKED: ' + v.locked_entity : (v.hovered_entity || '—')}</strong><br/>
+          Lock: <strong>${Math.round(v.wake_progress * 100)}%</strong> • Fist: <strong>${v.is_fist ? 'YES' : 'No'}</strong>
         `;
       } catch {}
     }, 200);

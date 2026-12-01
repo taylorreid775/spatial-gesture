@@ -130,23 +130,26 @@ class SpatialVisionEngine:
             )
         )
         self.zones: list[DeviceZone] = []
-        self.wake_hold_sec: float = 0.20
-        self.cooldown_sec: float = 0.80
-        self.dropout_grace_sec: float = 0.25
+        self.wake_hold_sec: float = 0.30
+        self.dwell_toggle_sec: float = 0.85
+        self.cooldown_sec: float = 0.90
+        self.dropout_grace_sec: float = 0.35
         self.ema_alpha: float = 0.50
 
         self._hover_entity: Optional[str] = None
         self._hover_started_at: float = 0.0
         self._last_trigger_at: float = 0.0
-        self._was_pinching: bool = False
+        self._was_fist: bool = False
         self._smooth_origin: Optional[tuple[float, float]] = None
         self._smooth_tip: Optional[tuple[float, float]] = None
         self._last_seen_at: float = 0.0
 
-        # Pinch-drag & swipe state
+        # Target-lock & whole-hand action state (pinch-free!)
         self._locked_entity: Optional[str] = None
-        self._pinch_start_y: float = 0.0
-        self._pinch_start_at: float = 0.0
+        self._locked_name: str = ""
+        self._lock_start_y: float = 0.0
+        self._lock_start_x: float = 0.0
+        self._lock_started_at: float = 0.0
         self._drag_started: bool = False
         self._drag_base_level: int = 50
         self._last_drag_emit_at: float = 0.0
@@ -155,8 +158,9 @@ class SpatialVisionEngine:
         self.status: dict[str, Any] = {
             "hand_detected": False,
             "hovered_entity": None,
+            "locked_entity": None,
             "wake_progress": 0.0,
-            "is_pinching": False,
+            "is_fist": False,
             "last_triggered": None,
         }
 
@@ -181,31 +185,38 @@ class SpatialVisionEngine:
 
         hit_entity: Optional[str] = None
         hit_point: Optional[tuple[float, float]] = None
-        is_pinching = False
+        is_fist = False
         ray_origin: Optional[tuple[float, float]] = None
         ray_tip: Optional[tuple[float, float]] = None
+
+        def _detect_fist(hlm: Any) -> bool:
+            # Closed fist: index, middle, ring, pinky tips are closer to wrist (0) than their MCP knuckles
+            wrist = hlm[0]
+            curled = 0
+            for tip_i, mcp_i in ((8, 5), (12, 9), (16, 13), (20, 17)):
+                d_tip = (hlm[tip_i].x - wrist.x) ** 2 + (hlm[tip_i].y - wrist.y) ** 2
+                d_mcp = (hlm[mcp_i].x - wrist.x) ** 2 + (hlm[mcp_i].y - wrist.y) ** 2
+                if d_tip < d_mcp * 1.15:
+                    curled += 1
+            return curled >= 3
 
         if results.hand_landmarks:
             lm = results.hand_landmarks[0]
             ray_origin = (lm[5].x, lm[5].y)
             ray_tip = (lm[8].x, lm[8].y)
-            scale = max(((lm[9].x - lm[0].x) ** 2 + (lm[9].y - lm[0].y) ** 2) ** 0.5, 0.05)
-            pinch_dist = ((lm[4].x - lm[8].x) ** 2 + (lm[4].y - lm[8].y) ** 2) ** 0.5 / scale
-            is_pinching = pinch_dist < 0.35
+            is_fist = _detect_fist(lm)
         else:
-            # Across-the-room fallback: PoseLandmarker finds raised arm, then crops hand for pinch
+            # Across-the-room fallback: PoseLandmarker finds raised arm, then crops hand for finger ray & fist
             pose_res = self._pose.detect(mp_image)
             if pose_res.pose_landmarks:
                 plm = pose_res.pose_landmarks[0]
-                # Pick whichever wrist (15=left, 16=right) is higher (smaller y) and visible
-                candidates = [(13, 15, 19), (14, 16, 20)]  # (elbow, wrist, index)
+                candidates = [(13, 15, 19), (14, 16, 20)]
                 best_arm = min(candidates, key=lambda idx: plm[idx[1]].y)
                 elbow, wrist, idx_pt = plm[best_arm[0]], plm[best_arm[1]], plm[best_arm[2]]
                 if wrist.visibility > 0.35 and elbow.visibility > 0.35:
                     ray_origin = (elbow.x, elbow.y)
                     ray_tip = (idx_pt.x if idx_pt.visibility > 0.35 else wrist.x, idx_pt.y if idx_pt.visibility > 0.35 else wrist.y)
 
-                    # Zoomed crop around hand to detect pinch at distance
                     cx, cy = int(ray_tip[0] * w), int(ray_tip[1] * h)
                     half = max(60, int(min(h, w) * 0.12))
                     x1, y1 = max(0, cx - half), max(0, cy - half)
@@ -215,13 +226,10 @@ class SpatialVisionEngine:
                         crop_res = self._landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=crop))
                         if crop_res.hand_landmarks:
                             hlm = crop_res.hand_landmarks[0]
-                            # Map zoomed crop landmarks back to full-frame normalized [0..1] for true finger pointing!
                             cw, ch = (x2 - x1), (y2 - y1)
                             ray_origin = ((x1 + hlm[5].x * cw) / w, (y1 + hlm[5].y * ch) / h)
                             ray_tip = ((x1 + hlm[8].x * cw) / w, (y1 + hlm[8].y * ch) / h)
-                            scale = max(((hlm[9].x - hlm[0].x) ** 2 + (hlm[9].y - hlm[0].y) ** 2) ** 0.5, 0.05)
-                            pinch_dist = ((hlm[4].x - hlm[8].x) ** 2 + (hlm[4].y - hlm[8].y) ** 2) ** 0.5 / scale
-                            is_pinching = pinch_dist < 0.38
+                            is_fist = _detect_fist(hlm)
 
         if ray_origin and ray_tip:
             # Smooth ray endpoints with EMA to eliminate jitter at distance
@@ -273,37 +281,72 @@ class SpatialVisionEngine:
             if hit_point:
                 cv2.circle(frame, p1, 10, (80, 230, 140), 2)
 
-            if hit_entity != self._hover_entity:
-                self._hover_entity = hit_entity
-                self._hover_started_at = now
-            held_sec = (now - self._hover_started_at) if hit_entity else 0.0
-            wake_progress = min(1.0, held_sec / self.wake_hold_sec) if hit_entity else 0.0
+            cur_x, cur_y = s_tip[0], s_tip[1]
 
-            cur_y = s_tip[1]
+            # 1) If not locked yet, aim at a zone for `wake_hold_sec` (0.30s) to lock on
+            if self._locked_entity is None:
+                if hit_entity != self._hover_entity:
+                    self._hover_entity = hit_entity
+                    self._hover_started_at = now
+                held_sec = (now - self._hover_started_at) if hit_entity else 0.0
+                wake_progress = min(1.0, held_sec / self.wake_hold_sec) if hit_entity else 0.0
 
-            # Start pinch session when armed
-            if (
-                hit_entity
-                and wake_progress >= 1.0
-                and is_pinching
-                and not self._was_pinching
-                and (now - self._last_trigger_at) >= self.cooldown_sec
-            ):
-                self._locked_entity = hit_entity
-                self._pinch_start_y = cur_y
-                self._pinch_start_at = now
-                self._drag_started = False
-                self._last_drag_emit_at = 0.0
-                self._last_drag_level = None
-                self._drag_base_level = get_level(hit_entity) if get_level else 50
+                if hit_entity and wake_progress >= 1.0 and (now - self._last_trigger_at) >= self.cooldown_sec:
+                    self._locked_entity = hit_entity
+                    matched = next((z.name for z in self.zones if z.entity_id == hit_entity), hit_entity)
+                    self._locked_name = matched
+                    self._lock_start_x = cur_x
+                    self._lock_start_y = cur_y
+                    self._lock_started_at = now
+                    self._drag_started = False
+                    self._last_drag_emit_at = 0.0
+                    self._last_drag_level = None
+                    self._drag_base_level = get_level(hit_entity) if get_level else 50
+            else:
+                # 2) Locked onto target: whole-hand UP/DOWN, quick flick, Fist, or Dwell!
+                wake_progress = 1.0
+                lock_elapsed = now - self._lock_started_at
+                dy = self._lock_start_y - cur_y  # hand UP = positive
+                dx_abs = abs(cur_x - self._lock_start_x)
 
-            # Active pinch-drag (while holding pinch on locked entity)
-            if self._locked_entity and is_pinching:
-                dy = self._pinch_start_y - cur_y  # moving hand UP = positive
-                pinch_elapsed = now - self._pinch_start_at
-                if abs(dy) > 0.035 or pinch_elapsed > 0.30:
+                # Draw LOCKED badge on frame
+                cv2.putText(
+                    frame,
+                    f"LOCKED: {self._locked_name}",
+                    (24, 44),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.9,
+                    (80, 230, 140),
+                    2,
+                    cv2.LINE_AA,
+                )
+
+                # Sideways pull cancels lock cleanly
+                if dx_abs > 0.22:
+                    self._locked_entity = None
+                    self._hover_entity = None
+                # Fist gesture -> immediate toggle!
+                elif is_fist and not self._was_fist:
+                    entity = self._locked_entity
+                    self._locked_entity = None
+                    self._hover_entity = None
+                    self._last_trigger_at = now
+                    self.status["last_triggered"] = {"entity_id": entity, "action": "toggle", "at": time.time()}
+                    if on_action:
+                        on_action(entity, "toggle", None)
+                # Quick flick UP/DOWN within 0.45s of locking -> full open/on or close/off!
+                elif lock_elapsed < 0.45 and abs(dy) >= 0.09:
+                    entity = self._locked_entity
+                    act = "turn_on" if dy > 0 else "turn_off"
+                    self._locked_entity = None
+                    self._hover_entity = None
+                    self._last_trigger_at = now
+                    self.status["last_triggered"] = {"entity_id": entity, "action": act, "at": time.time()}
+                    if on_action:
+                        on_action(entity, act, None)
+                # Controlled UP/DOWN hand movement -> continuous level (0..100%)
+                elif abs(dy) >= 0.035:
                     self._drag_started = True
-                    # Map full +/-25% of frame height to 0..100%
                     target_level = max(0, min(100, round(self._drag_base_level + dy * 400)))
                     if (now - self._last_drag_emit_at) >= 0.28 and target_level != self._last_drag_level:
                         self._last_drag_emit_at = now
@@ -311,48 +354,38 @@ class SpatialVisionEngine:
                         if on_action:
                             on_action(self._locked_entity, "set_level", target_level)
 
-                    # Draw live vertical level HUD next to hand
-                    hx, hy = int(s_tip[0] * w), int(cur_y * h)
+                    hx, hy = int(cur_x * w), int(cur_y * h)
                     cv2.rectangle(frame, (hx + 20, hy - 50), (hx + 36, hy + 50), (40, 44, 56), -1)
-                    fill_h = int(target_level)
-                    cv2.rectangle(frame, (hx + 20, hy + 50 - fill_h), (hx + 36, hy + 50), (80, 230, 140), -1)
+                    cv2.rectangle(frame, (hx + 20, hy + 50 - target_level), (hx + 36, hy + 50), (80, 230, 140), -1)
                     cv2.putText(frame, f"{target_level}%", (hx + 44, hy + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-
-            # Pinch released -> check quick swipe up/down OR quick toggle
-            if self._locked_entity and not is_pinching and self._was_pinching:
-                dy = self._pinch_start_y - cur_y
-                pinch_elapsed = now - self._pinch_start_at
-                entity = self._locked_entity
-                self._locked_entity = None
-                self._last_trigger_at = now
-
-                if pinch_elapsed < 0.45 and abs(dy) >= 0.07:
-                    # Quick swipe up = full open/on, quick swipe down = full close/off
-                    act = "turn_on" if dy > 0 else "turn_off"
-                    self.status["last_triggered"] = {"entity_id": entity, "action": act, "at": time.time()}
-                    if on_action:
-                        on_action(entity, act, None)
-                elif not self._drag_started:
+                # Steady dwell without moving -> toggle!
+                elif not self._drag_started and lock_elapsed >= self.dwell_toggle_sec:
+                    entity = self._locked_entity
+                    self._locked_entity = None
+                    self._hover_entity = None
+                    self._last_trigger_at = now
                     self.status["last_triggered"] = {"entity_id": entity, "action": "toggle", "at": time.time()}
                     if on_action:
                         on_action(entity, "toggle", None)
 
-            self._was_pinching = is_pinching
+            self._was_fist = is_fist
             self.status.update({
                 "hand_detected": True,
                 "hovered_entity": self._locked_entity or hit_entity,
+                "locked_entity": self._locked_entity,
                 "wake_progress": 1.0 if self._locked_entity else round(wake_progress, 2),
-                "is_pinching": is_pinching,
+                "is_fist": is_fist,
             })
         else:
             self._hover_entity = None
             self._locked_entity = None
-            self._was_pinching = False
+            self._was_fist = False
             self.status.update({
                 "hand_detected": False,
                 "hovered_entity": None,
+                "locked_entity": None,
                 "wake_progress": 0.0,
-                "is_pinching": False,
+                "is_fist": False,
             })
 
         return frame
