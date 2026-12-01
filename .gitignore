@@ -4,5 +4,6 @@ __pycache__/
 .env
 zones.json
 models/*.task
+models/*.joblib
 data/
 .DS_Store

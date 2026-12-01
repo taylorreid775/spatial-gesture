@@ -9,15 +9,19 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import cv2
+import joblib
 import mediapipe as mp
 import numpy as np
 from mediapipe.tasks.python import BaseOptions
 from mediapipe.tasks.python import vision as mp_vision
 
+from .features import extract_sequence_features
+
 MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "hand_landmarker.task"
 MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
 POSE_MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "pose_landmarker_full.task"
 POSE_MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task"
+CLF_PATH = Path(__file__).resolve().parent.parent / "models" / "gesture_clf.joblib"
 
 
 def _ensure_model(path: Path = MODEL_PATH, url: str = MODEL_URL) -> Path:
@@ -149,6 +153,7 @@ class SpatialVisionEngine:
 
         # Rolling 15s buffer of 2D + 3D landmarks for scikit-learn dataset export
         self.landmark_buffer: deque[dict[str, Any]] = deque(maxlen=300)
+        self._gesture_clf = joblib.load(CLF_PATH) if CLF_PATH.exists() else None
 
         self._hover_entity: Optional[str] = None
         self._hover_started_at: float = 0.0
@@ -368,11 +373,31 @@ class SpatialVisionEngine:
                     cv2.LINE_AA,
                 )
 
+                # Optional ML classifier prediction on recent 3D body-normalized frames
+                ml_action: Optional[str] = None
+                if self._gesture_clf is not None and lock_elapsed >= 0.25 and len(self.landmark_buffer) >= 12:
+                    recent_3d = [f["pose_3d"] for f in list(self.landmark_buffer)[-12:] if f.get("pose_3d")]
+                    if len(recent_3d) >= 6:
+                        feats = extract_sequence_features(recent_3d).reshape(1, -1)
+                        probs = self._gesture_clf.predict_proba(feats)[0]
+                        best_i = int(np.argmax(probs))
+                        best_lbl = str(self._gesture_clf.classes_[best_i])
+                        if probs[best_i] >= 0.72 and best_lbl in {"swipe_up", "swipe_down"}:
+                            ml_action = "turn_on" if best_lbl == "swipe_up" else "turn_off"
+
                 # 0.18s settle buffer after arming so residual arm-raise motion doesn't misfire
                 if lock_elapsed < 0.18:
                     self._lock_start_y = cur_y
                     self._lock_start_x = cur_x
                     self._lock_shoulder_y = active_shoulder_y
+                elif ml_action is not None:
+                    entity = self._locked_entity
+                    self._locked_entity = None
+                    self._hover_entity = None
+                    self._last_trigger_at = now
+                    self.status["last_triggered"] = {"entity_id": entity, "action": ml_action, "at": time.time()}
+                    if on_action:
+                        on_action(entity, ml_action, None)
                 # Sideways pull cancels lock cleanly
                 elif dx_abs > 0.22:
                     self._locked_entity = None
