@@ -153,8 +153,15 @@ class SpatialVisionEngine:
     ) -> np.ndarray:
         """Annotate frame with hand ray, zones, and update gesture state machine."""
         h, w = frame.shape[:2]
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        # Downscale full-frame inference to max 960px wide (MediaPipe resizes internally anyway;
+        # feeding 4K directly wastes huge memory bandwidth). Keep full `frame` for zoomed hand crop!
+        infer_scale = min(1.0, 960.0 / max(w, 1))
+        if infer_scale < 1.0:
+            small = cv2.resize(frame, (int(w * infer_scale), int(h * infer_scale)))
+        else:
+            small = frame
+        rgb_small = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_small)
         results = self._landmarker.detect(mp_image)
         now = time.monotonic()
 
@@ -190,7 +197,7 @@ class SpatialVisionEngine:
                     x1, y1 = max(0, cx - half), max(0, cy - half)
                     x2, y2 = min(w, cx + half), min(h, cy + half)
                     if x2 - x1 > 20 and y2 - y1 > 20:
-                        crop = cv2.resize(rgb[y1:y2, x1:x2], (256, 256))
+                        crop = cv2.cvtColor(cv2.resize(frame[y1:y2, x1:x2], (256, 256)), cv2.COLOR_BGR2RGB)
                         crop_res = self._landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=crop))
                         if crop_res.hand_landmarks:
                             hlm = crop_res.hand_landmarks[0]

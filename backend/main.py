@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
@@ -95,18 +96,29 @@ def _placeholder_frame(message: str) -> np.ndarray:
 
 def _mjpeg_generator():
     while True:
+        t0 = time.monotonic()
         frame = camera.get_frame()
         if frame is None:
             frame = _placeholder_frame(camera.last_error or "Waiting for camera frame...")
         else:
             frame = vision.process_frame(frame, on_trigger=_on_gesture_trigger)
 
-        ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        # Cap MJPEG stream width to 1280px so 4K cameras don't saturate CPU/browser
+        fh, fw = frame.shape[:2]
+        if fw > 1280:
+            scale = 1280.0 / fw
+            frame = cv2.resize(frame, (1280, int(fh * scale)))
+
+        ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
         if ok:
             yield (
                 b"--frame\r\n"
                 b"Content-Type: image/jpeg\r\n\r\n" + buf.tobytes() + b"\r\n"
             )
+        # Cap stream loop to ~20 FPS to prevent 100% CPU spin on fanless laptops
+        elapsed = time.monotonic() - t0
+        if elapsed < 0.05:
+            time.sleep(0.05 - elapsed)
 
 
 @app.get("/")
