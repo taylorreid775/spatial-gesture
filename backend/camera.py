@@ -1,5 +1,6 @@
 """Threaded OpenCV camera capture supporting local webcams and phone RTSP/MJPEG streams."""
 
+import sys
 import threading
 import time
 from typing import Optional
@@ -20,16 +21,32 @@ class CameraStream:
         self._thread: Optional[threading.Thread] = None
         self.last_error: Optional[str] = None
 
+    def _open_capture(self) -> Optional[cv2.VideoCapture]:
+        if self.source.isdigit():
+            idx = int(self.source)
+            if sys.platform == "darwin":
+                cap = cv2.VideoCapture(idx, cv2.CAP_AVFOUNDATION)
+                if cap.isOpened():
+                    return cap
+                cap.release()
+            cap = cv2.VideoCapture(idx)
+            if cap.isOpened():
+                return cap
+            cap.release()
+            return None
+
+        cap = cv2.VideoCapture(self.source)
+        if cap.isOpened():
+            return cap
+        cap.release()
+        return None
+
     def start(self, source: Optional[str] = None) -> None:
         if source is not None:
             self.source = source
         self.stop()
-        src: int | str = int(self.source) if self.source.isdigit() else self.source
-        self._cap = cv2.VideoCapture(src)
-        if not self._cap.isOpened():
-            self.last_error = f"Could not open camera source: {self.source}"
-            return
-        self.last_error = None
+        with self._lock:
+            self._frame = None
         self._running = True
         self._thread = threading.Thread(target=self._reader_loop, daemon=True)
         self._thread.start()
@@ -43,13 +60,21 @@ class CameraStream:
             self._cap = None
 
     def _reader_loop(self) -> None:
-        while self._running and self._cap is not None:
+        while self._running:
+            if self._cap is None or not self._cap.isOpened():
+                self._cap = self._open_capture()
+                if self._cap is None:
+                    self.last_error = f"Waiting for camera source: {self.source} (try 0, 1, or click Switch Camera)"
+                    time.sleep(1.5)
+                    continue
+                self.last_error = None
+
             ok, frame = self._cap.read()
             if ok and frame is not None:
                 with self._lock:
                     self._frame = frame
             else:
-                time.sleep(0.03)
+                time.sleep(0.05)
 
     def get_frame(self) -> Optional[np.ndarray]:
         with self._lock:
