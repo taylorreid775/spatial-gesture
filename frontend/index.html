@@ -177,6 +177,19 @@
     </div>
 
     <div>
+      <div class="section-title">Dataset & Training (Last 2.5s → JSON)</div>
+      <div class="card">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px;">
+          <button onclick="saveClip('point_blinds')">Save: Point Blinds</button>
+          <button onclick="saveClip('not_pointing')">Save: Not Pointing</button>
+          <button onclick="saveClip('swipe_up')">Save: Swipe Up</button>
+          <button onclick="saveClip('swipe_down')">Save: Swipe Down</button>
+        </div>
+        <div class="device-meta" id="clipStatus">0 clips saved in data/clips/</div>
+      </div>
+    </div>
+
+    <div>
       <div class="section-title">Room Devices (Auto-Calibrate)</div>
       <div class="card" id="deviceList">Loading devices...</div>
     </div>
@@ -197,9 +210,11 @@
     const overlay = document.getElementById('overlay');
 
     async function fetchInitial() {
-      const [zRes, dRes] = await Promise.all([fetch('/api/zones'), fetch('/api/ha/devices')]);
+      const [zRes, dRes, cRes] = await Promise.all([fetch('/api/zones'), fetch('/api/ha/devices'), fetch('/api/clips/count')]);
       zones = await zRes.json();
       const dData = await dRes.json();
+      const cData = await cRes.json();
+      document.getElementById('clipStatus').textContent = `${cData.total_clips} clips saved in data/clips/`;
       devices = dData.devices;
       const pill = document.getElementById('modePill');
       pill.textContent = dData.demo_mode ? 'Demo Mode (No HA Token)' : 'Home Assistant Live';
@@ -365,6 +380,20 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ source: src }),
       });
+    }
+
+    async function saveClip(label) {
+      const res = await fetch('/api/clips/save', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ label }),
+      });
+      if (!res.ok) {
+        document.getElementById('clipStatus').textContent = 'No pose frames buffered yet — step into view first.';
+        return;
+      }
+      const data = await res.json();
+      document.getElementById('clipStatus').textContent = `Saved ${data.saved} (${data.frames} frames) • Total: ${data.total_clips}`;
     }
 
     setInterval(async () => {

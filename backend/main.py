@@ -24,6 +24,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
 ZONES_PATH = BASE_DIR / "zones.json"
+CLIPS_DIR = BASE_DIR / "data" / "clips"
 FRONTEND_INDEX = BASE_DIR / "frontend" / "index.html"
 
 camera = CameraStream(os.getenv("CAMERA_SOURCE", "0"))
@@ -208,3 +209,29 @@ async def calibrate_device(entity_id: str, name: str = "") -> dict[str, Any]:
 async def set_camera_source(payload: CameraSourcePayload) -> dict[str, Any]:
     camera.start(payload.source.strip())
     return {"source": camera.source, "error": camera.last_error}
+
+
+class ClipPayload(BaseModel):
+    label: str
+
+
+@app.post("/api/clips/save")
+async def save_landmark_clip(payload: ClipPayload) -> dict[str, Any]:
+    """Save the last 2.5s of 2D + 3D pose_world_landmarks to JSON for scikit-learn training."""
+    frames = list(vision.landmark_buffer)
+    if not frames:
+        raise HTTPException(status_code=400, detail="No pose frames buffered yet.")
+    CLIPS_DIR.mkdir(parents=True, exist_ok=True)
+    safe_label = "".join(c if c.isalnum() or c in "-_" else "_" for c in payload.label.strip())
+    fname = f"{safe_label}_{int(time.time() * 1000)}.json"
+    out_path = CLIPS_DIR / fname
+    out_path.write_text(json.dumps({"label": safe_label, "frame_count": len(frames), "frames": frames}, indent=2))
+    total = len(list(CLIPS_DIR.glob("*.json")))
+    return {"saved": fname, "frames": len(frames), "total_clips": total}
+
+
+@app.get("/api/clips/count")
+async def get_clip_count() -> dict[str, int]:
+    if not CLIPS_DIR.exists():
+        return {"total_clips": 0}
+    return {"total_clips": len(list(CLIPS_DIR.glob("*.json")))}

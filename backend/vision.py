@@ -3,6 +3,7 @@
 import asyncio
 import time
 import urllib.request
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -135,9 +136,9 @@ class SpatialVisionEngine:
                 base_options=BaseOptions(model_asset_path=str(pose_model)),
                 running_mode=mp_vision.RunningMode.IMAGE,
                 num_poses=1,
-                min_pose_detection_confidence=0.50,
-                min_pose_presence_confidence=0.50,
-                min_tracking_confidence=0.50,
+                min_pose_detection_confidence=0.38,
+                min_pose_presence_confidence=0.38,
+                min_tracking_confidence=0.38,
             )
         )
         self.zones: list[DeviceZone] = []
@@ -145,6 +146,9 @@ class SpatialVisionEngine:
         self.cooldown_sec: float = 2.00
         self.dropout_grace_sec: float = 0.30
         self.ema_alpha: float = 0.50
+
+        # Rolling 2.5s buffer of 2D + 3D landmarks for scikit-learn dataset export
+        self.landmark_buffer: deque[dict[str, Any]] = deque(maxlen=60)
 
         self._hover_entity: Optional[str] = None
         self._hover_started_at: float = 0.0
@@ -220,6 +224,30 @@ class SpatialVisionEngine:
             pose_res = self._pose.detect(mp_image)
             if pose_res.pose_landmarks:
                 plm = pose_res.pose_landmarks[0]
+                pwlm = pose_res.pose_world_landmarks[0] if pose_res.pose_world_landmarks else None
+
+                # Draw shoulder -> elbow -> wrist skeleton on frame for visual debugging
+                for s_i, e_i, w_i in ((11, 13, 15), (12, 14, 16)):
+                    s_pt, e_pt, w_pt = plm[s_i], plm[e_i], plm[w_i]
+                    if s_pt.visibility > 0.35 and e_pt.visibility > 0.35:
+                        cv2.line(frame, (int(s_pt.x * w), int(s_pt.y * h)), (int(e_pt.x * w), int(e_pt.y * h)), (180, 180, 200), 2)
+                    if e_pt.visibility > 0.35 and w_pt.visibility > 0.35:
+                        cv2.line(frame, (int(e_pt.x * w), int(e_pt.y * h)), (int(w_pt.x * w), int(w_pt.y * h)), (180, 180, 200), 2)
+                    for pt in (s_pt, e_pt, w_pt):
+                        if pt.visibility > 0.35:
+                            cv2.circle(frame, (int(pt.x * w), int(pt.y * h)), 4, (255, 210, 80), -1)
+
+                # Record 2D + 3D world landmarks (shoulder/elbow/wrist/index) to ring buffer
+                arm_indices = (11, 12, 13, 14, 15, 16, 19, 20)
+                self.landmark_buffer.append({
+                    "t": time.time(),
+                    "pose_2d": {str(i): [round(plm[i].x, 4), round(plm[i].y, 4), round(plm[i].visibility, 3)] for i in arm_indices},
+                    "pose_3d": (
+                        {str(i): [round(pwlm[i].x, 4), round(pwlm[i].y, 4), round(pwlm[i].z, 4)] for i in arm_indices}
+                        if pwlm else None
+                    ),
+                })
+
                 candidates = [(11, 13, 15), (12, 14, 16)]  # (shoulder, elbow, wrist)
                 best_arm = min(candidates, key=lambda idx: plm[idx[2]].y)
                 shoulder, elbow, wrist = plm[best_arm[0]], plm[best_arm[1]], plm[best_arm[2]]
@@ -336,8 +364,12 @@ class SpatialVisionEngine:
                     cv2.LINE_AA,
                 )
 
+                # 0.18s settle buffer after arming so residual arm-raise motion doesn't misfire
+                if lock_elapsed < 0.18:
+                    self._lock_start_y = cur_y
+                    self._lock_start_x = cur_x
                 # Sideways pull cancels lock cleanly
-                if dx_abs > 0.22:
+                elif dx_abs > 0.22:
                     self._locked_entity = None
                     self._hover_entity = None
                 # Quick or deliberate UP/DOWN movement -> open_cover/turn_on (UP) or close_cover/turn_off (DOWN)
