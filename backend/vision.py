@@ -130,10 +130,10 @@ class SpatialVisionEngine:
             )
         )
         self.zones: list[DeviceZone] = []
-        self.wake_hold_sec: float = 0.40
-        self.cooldown_sec: float = 1.20
+        self.wake_hold_sec: float = 0.20
+        self.cooldown_sec: float = 0.80
         self.dropout_grace_sec: float = 0.25
-        self.ema_alpha: float = 0.45
+        self.ema_alpha: float = 0.50
 
         self._hover_entity: Optional[str] = None
         self._hover_started_at: float = 0.0
@@ -168,9 +168,8 @@ class SpatialVisionEngine:
     ) -> np.ndarray:
         """Annotate frame with hand ray, zones, and update gesture state machine."""
         h, w = frame.shape[:2]
-        # Downscale full-frame inference to max 960px wide (MediaPipe resizes internally anyway;
-        # feeding 4K directly wastes huge memory bandwidth). Keep full `frame` for zoomed hand crop!
-        infer_scale = min(1.0, 960.0 / max(w, 1))
+        # Downscale full-frame inference to max 1280px wide for crispness without 4K overload.
+        infer_scale = min(1.0, 1280.0 / max(w, 1))
         if infer_scale < 1.0:
             small = cv2.resize(frame, (int(w * infer_scale), int(h * infer_scale)))
         else:
@@ -216,6 +215,10 @@ class SpatialVisionEngine:
                         crop_res = self._landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=crop))
                         if crop_res.hand_landmarks:
                             hlm = crop_res.hand_landmarks[0]
+                            # Map zoomed crop landmarks back to full-frame normalized [0..1] for true finger pointing!
+                            cw, ch = (x2 - x1), (y2 - y1)
+                            ray_origin = ((x1 + hlm[5].x * cw) / w, (y1 + hlm[5].y * ch) / h)
+                            ray_tip = ((x1 + hlm[8].x * cw) / w, (y1 + hlm[8].y * ch) / h)
                             scale = max(((hlm[9].x - hlm[0].x) ** 2 + (hlm[9].y - hlm[0].y) ** 2) ** 0.5, 0.05)
                             pinch_dist = ((hlm[4].x - hlm[8].x) ** 2 + (hlm[4].y - hlm[8].y) ** 2) ** 0.5 / scale
                             is_pinching = pinch_dist < 0.38
