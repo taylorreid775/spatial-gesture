@@ -309,10 +309,10 @@ class SpatialVisionEngine:
                 dy = self._lock_start_y - cur_y  # hand UP = positive
                 dx_abs = abs(cur_x - self._lock_start_x)
 
-                # Draw LOCKED badge on frame
+                # Draw ARMED badge on frame
                 cv2.putText(
                     frame,
-                    f"LOCKED: {self._locked_name}",
+                    f"ARMED: {self._locked_name}",
                     (24, 44),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.9,
