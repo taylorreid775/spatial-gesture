@@ -221,15 +221,19 @@ class SpatialVisionEngine:
             pose_res = self._pose.detect(mp_image)
             if pose_res.pose_landmarks:
                 plm = pose_res.pose_landmarks[0]
-                candidates = [(13, 15, 19), (14, 16, 20)]
+                candidates = [(13, 15), (14, 16)]
                 best_arm = min(candidates, key=lambda idx: plm[idx[1]].y)
-                elbow, wrist, idx_pt = plm[best_arm[0]], plm[best_arm[1]], plm[best_arm[2]]
+                elbow, wrist = plm[best_arm[0]], plm[best_arm[1]]
                 if wrist.visibility > 0.35 and elbow.visibility > 0.35:
+                    # Use elbow -> wrist (much more stable than PoseLandmarker's noisy index point)
                     ray_origin = (elbow.x, elbow.y)
-                    ray_tip = (idx_pt.x if idx_pt.visibility > 0.35 else wrist.x, idx_pt.y if idx_pt.visibility > 0.35 else wrist.y)
+                    ray_tip = (wrist.x, wrist.y)
 
-                    cx, cy = int(ray_tip[0] * w), int(ray_tip[1] * h)
-                    half = max(60, int(min(h, w) * 0.12))
+                    # Shift zoomed hand crop slightly forward past the wrist so fingers are centered
+                    fwd_x = wrist.x + (wrist.x - elbow.x) * 0.35
+                    fwd_y = wrist.y + (wrist.y - elbow.y) * 0.35
+                    cx, cy = int(fwd_x * w), int(fwd_y * h)
+                    half = max(72, int(min(h, w) * 0.13))
                     x1, y1 = max(0, cx - half), max(0, cy - half)
                     x2, y2 = min(w, cx + half), min(h, cy + half)
                     if x2 - x1 > 20 and y2 - y1 > 20:
