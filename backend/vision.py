@@ -162,6 +162,7 @@ class SpatialVisionEngine:
         self._locked_entity: Optional[str] = None
         self._locked_name: str = ""
         self._locked_arm_side: int = 1  # 0=Left, 1=Right
+        self._locked_shoulder_xy: tuple[float, float] = (0.5, 0.5)
         self._lock_start_wrist_y: float = 0.0
         self._lock_start_wrist_x: float = 0.0
         self._lock_shoulder_y: float = 0.5
@@ -260,7 +261,8 @@ class SpatialVisionEngine:
         hit_point: Optional[tuple[float, float]] = None
         wall_hit_3d: Optional[tuple[float, float]] = None
         is_fist = False
-        is_pointing_pose = True
+        # Require positive hand-pointing confirmation before arming (prevents occluded back-turned arms & tablet holders!)
+        is_pointing_pose = False
         pointing_prob: Optional[float] = None
         ray_origin: Optional[tuple[float, float]] = None
         ray_tip: Optional[tuple[float, float]] = None
@@ -304,11 +306,7 @@ class SpatialVisionEngine:
                     if sc[j] > 0.25:
                         cv2.circle(frame, (int(kp[j][0] * w), int(kp[j][1] * h)), 4, (255, 210, 80), -1)
 
-                if sc[w_i] < 0.25 or sc[e_i] < 0.25 or sc[s_i] < 0.30:
-                    continue
-
-                # If already ARMED, stay locked onto the exact same arm (Left vs Right) so wrist Y never jumps!
-                if self._locked_entity is not None and side_idx != self._locked_arm_side:
+                if sc[w_i] < 0.52 or sc[e_i] < 0.45 or sc[s_i] < 0.40:
                     continue
 
                 s_pt, e_pt, w_pt, hip_pt = kp[s_i], kp[e_i], kp[w_i], kp[h_i]
@@ -316,22 +314,28 @@ class SpatialVisionEngine:
                 torso_h = max(0.08, float(hip_pt[1] - s_pt[1])) if sc[h_i] > 0.30 else 0.18
 
                 if self._locked_entity is not None:
-                    # While ARMED, keep tracking wrist smoothly even if elbow bends during swipe!
-                    best_choice = (-999.0, side_idx, kp, sc, s_pt, e_pt, w_pt, hip_pt, ank_pt)
-                    break
+                    if side_idx != self._locked_arm_side:
+                        continue
+                    # Stay locked onto the SAME person (by shoulder proximity) so another person in a chair never steals tracking!
+                    sh_dist = float(((s_pt[0] - self._locked_shoulder_xy[0]) ** 2 + (s_pt[1] - self._locked_shoulder_xy[1]) ** 2) ** 0.5)
+                    if sh_dist < 0.18:
+                        best_choice = (sh_dist - 100.0, side_idx, kp, sc, s_pt, e_pt, w_pt, hip_pt, ank_pt)
+                    continue
 
                 v1 = s_pt - e_pt
                 v2 = w_pt - e_pt
-                n1 = float((v1[0] ** 2 + v1[1] ** 2) ** 2) ** 0.25
                 n1 = float((v1[0] ** 2 + v1[1] ** 2) ** 0.5)
                 n2 = float((v2[0] ** 2 + v2[1] ** 2) ** 0.5)
                 cos_elbow = float((v1[0] * v2[0] + v1[1] * v2[1]) / (n1 * n2)) if (n1 > 1e-5 and n2 > 1e-5) else -1.0
-                arm_straight = cos_elbow <= -0.40
+                arm_straight = cos_elbow <= -0.45  # >= ~117 deg (rejects bent elbows holding phone/tablet in lap)
 
-                wrist_above_hip = float(w_pt[1]) < float(s_pt[1]) + torso_h * 0.70
+                wrist_above_hip = float(w_pt[1]) < float(s_pt[1]) + torso_h * 0.55
                 reach = float(((w_pt[0] - s_pt[0]) ** 2 + (w_pt[1] - s_pt[1]) ** 2) ** 0.5)
-                if arm_straight and wrist_above_hip and (reach > torso_h * 0.42 or float(w_pt[1]) < float(s_pt[1])):
-                    rank = float(w_pt[1]) - reach * 0.5
+                if arm_straight and wrist_above_hip and (reach > torso_h * 0.50 or float(w_pt[1]) < float(s_pt[1]) - 0.02):
+                    # Rank relative to each person's OWN shoulder & torso (not raw image Y, which favors people sitting further back!)
+                    rel_y = float(w_pt[1] - s_pt[1]) / torso_h
+                    rel_reach = reach / torso_h
+                    rank = rel_y - rel_reach * 0.6
                     if best_choice is None or rank < best_choice[0]:
                         best_choice = (rank, side_idx, kp, sc, s_pt, e_pt, w_pt, hip_pt, ank_pt)
 
@@ -352,6 +356,7 @@ class SpatialVisionEngine:
             })
 
             active_shoulder_y = float(s_pt[1])
+            active_shoulder_xy = (float(s_pt[0]), float(s_pt[1]))
             wrist_xy = (float(w_pt[0]), float(w_pt[1]))
             ray_origin = (float(e_pt[0]), float(e_pt[1]))
             ray_tip = wrist_xy
@@ -490,6 +495,7 @@ class SpatialVisionEngine:
                 if hit_entity and wake_progress >= 1.0:
                     self._locked_entity = hit_entity
                     self._locked_arm_side = chosen_arm_side
+                    self._locked_shoulder_xy = active_shoulder_xy
                     matched = next((z.name for z in self.zones if z.entity_id == hit_entity), hit_entity)
                     self._locked_name = matched
                     self._lock_start_wrist_x = track_x
@@ -499,6 +505,7 @@ class SpatialVisionEngine:
                     self._lock_base_level = get_level(hit_entity) if get_level else 50
             else:
                 wake_progress = 1.0
+                self._locked_shoulder_xy = active_shoulder_xy
                 lock_elapsed = now - self._lock_started_at
                 dy_move = self._lock_start_wrist_y - track_y  # wrist UP = positive
                 dx_abs = abs(track_x - self._lock_start_wrist_x)
