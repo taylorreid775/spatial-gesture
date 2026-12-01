@@ -78,8 +78,10 @@ class CameraStream:
                     self._frame = frame
             else:
                 fail_count += 1
-                if fail_count >= 30:
+                # Continuity Camera & RTSP streams can take 2-4s to deliver their first frame
+                if fail_count >= 120:
                     self.last_error = f"Camera stream lost ({self.source}), reconnecting..."
+                    print(f"[camera] {self.last_error}", flush=True)
                     self._cap.release()
                     self._cap = None
                     fail_count = 0
