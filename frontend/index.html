@@ -158,6 +158,7 @@
       <div class="cam-controls">
         <input id="camSource" type="text" placeholder="0 (webcam) or http://phone-ip:8080/video" value="0" />
         <button onclick="setCameraSource()">Switch Camera</button>
+        <button onclick="refreshDepth()">Refresh 3D Depth</button>
         <button id="drawBtn" onclick="toggleDrawMode()">+ Draw Zone</button>
       </div>
     </div>
@@ -388,6 +389,10 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ source: src }),
       });
+    }
+
+    async function refreshDepth() {
+      await fetch('/api/depth/refresh', { method: 'POST' });
     }
 
     async function saveClip(label) {

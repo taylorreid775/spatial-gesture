@@ -104,6 +104,17 @@ async def lifespan(_app: FastAPI):
     _main_loop = asyncio.get_running_loop()
     load_zones()
     camera.start()
+    # Sync initial device levels from Home Assistant so wind-up protection knows open vs closed!
+    try:
+        for d in await ha_client.list_devices():
+            eid = d["entity_id"]
+            st = d.get("state", "")
+            if st in {"open", "on"}:
+                _cached_levels[eid] = 100
+            elif st in {"closed", "off"}:
+                _cached_levels[eid] = 0
+    except Exception:
+        pass
     yield
     camera.stop()
 
@@ -194,6 +205,13 @@ async def save_all_zones(zones: list[ZonePayload]) -> list[dict[str, Any]]:
 @app.get("/api/ha/devices")
 async def get_ha_devices() -> dict[str, Any]:
     devices = await ha_client.list_devices()
+    for d in devices:
+        eid = d["entity_id"]
+        st = d.get("state", "")
+        if st in {"open", "on"}:
+            _cached_levels[eid] = 100
+        elif st in {"closed", "off"}:
+            _cached_levels[eid] = 0
     return {"demo_mode": ha_client.is_demo, "devices": devices}
 
 
@@ -226,7 +244,17 @@ async def calibrate_device(entity_id: str, name: str = "") -> dict[str, Any]:
 @app.post("/api/camera/source")
 async def set_camera_source(payload: CameraSourcePayload) -> dict[str, Any]:
     camera.start(payload.source.strip())
+    vision.room_z_map = None  # Recompute 3D depth map on first frame from new camera!
     return {"source": camera.source, "error": camera.last_error}
+
+
+@app.post("/api/depth/refresh")
+async def refresh_room_depth() -> dict[str, Any]:
+    frame = camera.get_frame()
+    if frame is None:
+        raise HTTPException(status_code=400, detail="No camera frame available.")
+    vision.update_room_depth(frame)
+    return {"depth_ready": True}
 
 
 class ClipPayload(BaseModel):

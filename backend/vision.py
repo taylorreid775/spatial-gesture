@@ -1,4 +1,4 @@
-"""Hand-ray pointing, target-arming, and Magic Auto-Calibration vision engine powered by RTMPose."""
+"""3D Spatial Vision Engine: RTMPose + Depth Anything V2 3D Wall Raycast + MediaPipe Hand Crop."""
 
 import asyncio
 import time
@@ -12,19 +12,20 @@ import cv2
 import joblib
 import mediapipe as mp
 import numpy as np
+import onnxruntime as ort
 from mediapipe.tasks.python import BaseOptions
 from mediapipe.tasks.python import vision as mp_vision
 from rtmlib import Body
 
-from .features import extract_sequence_features
-
 MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "hand_landmarker.task"
 MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+DEPTH_MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "depth_anything_v2_small_quant.onnx"
+DEPTH_MODEL_URL = "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_quantized.onnx"
 CLF_PATH = Path(__file__).resolve().parent.parent / "models" / "gesture_clf.joblib"
 HAND_POINT_CLF_PATH = Path(__file__).resolve().parent.parent / "models" / "hand_pointing_clf.joblib"
 
 
-def _ensure_model(path: Path = MODEL_PATH, url: str = MODEL_URL) -> Path:
+def _ensure_model(path: Path, url: str) -> Path:
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         urllib.request.urlretrieve(url, path)
@@ -85,7 +86,6 @@ def _ray_segment_intersect(
 def ray_intersects_polygon(
     ox: float, oy: float, dx: float, dy: float, zone: DeviceZone, max_dist: float = 1.8
 ) -> Optional[tuple[float, float]]:
-    """Trace an extended ray forward from (ox, oy) along (dx, dy) to find where the point lands."""
     pts = zone.points
     if len(pts) < 3:
         return None
@@ -108,10 +108,12 @@ def ray_intersects_polygon(
 
 
 class SpatialVisionEngine:
-    """Overhead/multi-angle spatial pointing engine using RTMPose (Apache 2.0) + MediaPipe Hand Crop."""
+    """3D Spatial Vision Engine: RTMPose + Depth Anything V2 3D Wall Raycast + Zenodo Pointing Gate."""
 
     def __init__(self) -> None:
         hand_model = _ensure_model(MODEL_PATH, MODEL_URL)
+        depth_model = _ensure_model(DEPTH_MODEL_PATH, DEPTH_MODEL_URL)
+
         self._crop_landmarker = mp_vision.HandLandmarker.create_from_options(
             mp_vision.HandLandmarkerOptions(
                 base_options=BaseOptions(model_asset_path=str(hand_model)),
@@ -122,7 +124,6 @@ class SpatialVisionEngine:
                 min_tracking_confidence=0.35,
             )
         )
-        # Hybrid RTMPose: fast yolox_tiny detector + accurate rtmpose-m pose (~61ms on CPU, avoids PoseTracker wedge)
         self._pose_body = Body(
             det="https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/yolox_tiny_8xb8-300e_humanart-6f3252f9.zip",
             det_input_size=(416, 416),
@@ -131,12 +132,15 @@ class SpatialVisionEngine:
             backend="onnxruntime",
             device="cpu",
         )
+        self._depth_sess = ort.InferenceSession(str(depth_model), providers=["CPUExecutionProvider"])
+        self._depth_input_name = self._depth_sess.get_inputs()[0].name
+        self.room_z_map: Optional[np.ndarray] = None  # (518, 518) relative 3D depth map of static room
 
         self.zones: list[DeviceZone] = []
-        self.wake_hold_sec: float = 0.30
-        self.cooldown_sec: float = 2.00
-        self.dropout_grace_sec: float = 0.30
-        self.ema_alpha: float = 0.50
+        self.wake_hold_sec: float = 0.25
+        self.cooldown_sec: float = 1.80
+        self.dropout_grace_sec: float = 0.35
+        self.ema_alpha: float = 0.45
 
         self.landmark_buffer: deque[dict[str, Any]] = deque(maxlen=300)
         self._gesture_clf = joblib.load(CLF_PATH) if CLF_PATH.exists() else None
@@ -148,18 +152,17 @@ class SpatialVisionEngine:
         self._was_fist: bool = False
         self._smooth_origin: Optional[tuple[float, float]] = None
         self._smooth_tip: Optional[tuple[float, float]] = None
+        self._smooth_wall_hit: Optional[tuple[float, float]] = None
         self._last_seen_at: float = 0.0
 
         self._locked_entity: Optional[str] = None
         self._locked_name: str = ""
-        self._lock_start_y: float = 0.0
-        self._lock_start_x: float = 0.0
+        self._locked_arm_side: int = 1  # 0=Left, 1=Right
+        self._lock_start_wrist_y: float = 0.0
+        self._lock_start_wrist_x: float = 0.0
         self._lock_shoulder_y: float = 0.5
         self._lock_started_at: float = 0.0
-        self._drag_started: bool = False
-        self._drag_base_level: int = 50
-        self._last_drag_emit_at: float = 0.0
-        self._last_drag_level: Optional[int] = None
+        self._lock_base_level: int = 50
 
         self.status: dict[str, Any] = {
             "hand_detected": False,
@@ -167,8 +170,69 @@ class SpatialVisionEngine:
             "locked_entity": None,
             "wake_progress": 0.0,
             "is_fist": False,
+            "depth_ready": False,
             "last_triggered": None,
         }
+
+    def update_room_depth(self, frame: np.ndarray) -> None:
+        """Compute static 3D room depth map once from a background camera frame."""
+        inp = cv2.cvtColor(cv2.resize(frame, (518, 518)), cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+        inp = ((inp - [0.485, 0.456, 0.406]) / [0.229, 0.224, 0.225]).transpose(2, 0, 1)[None].astype(np.float32)
+        disp = self._depth_sess.run(None, {self._depth_input_name: inp})[0][0]
+        # Smooth slightly to remove pixel noise on glass windows
+        disp = cv2.GaussianBlur(disp, (9, 9), 0)
+        self.room_z_map = 1.0 / np.maximum(disp, 0.18)
+        self.status["depth_ready"] = True
+
+    def _raycast_3d_wall(
+        self,
+        sh_uv: tuple[float, float],
+        wr_uv: tuple[float, float],
+        hip_uv: tuple[float, float],
+        ank_uv: tuple[float, float],
+        aspect: float,
+    ) -> Optional[tuple[float, float]]:
+        """Unproject shoulder->wrist using 3D foreshortening and march until hitting room_z_map."""
+        if self.room_z_map is None:
+            return None
+        fx = 0.60
+        fy = fx * aspect
+
+        au = int(np.clip(ank_uv[0], 0.0, 0.999) * 517)
+        av = int(np.clip(ank_uv[1], 0.0, 0.999) * 517)
+        z_p = float(self.room_z_map[av, au])
+
+        def unproj(uv: tuple[float, float], z: float) -> np.ndarray:
+            return np.array([(uv[0] - 0.5) / fx * z, (uv[1] - 0.5) / fy * z, z], dtype=np.float32)
+
+        p_sh = unproj(sh_uv, z_p)
+        p_hip = unproj(hip_uv, z_p)
+        torso_3d = max(0.10, float(np.linalg.norm(p_hip - p_sh)))
+        arm_3d = torso_3d * 1.15
+
+        p_wr_flat = unproj(wr_uv, z_p)
+        d_xy = float(np.linalg.norm(p_wr_flat[:2] - p_sh[:2]))
+        dz = float(np.sqrt(max(0.0, arm_3d * arm_3d - d_xy * d_xy)))
+        p_wr = unproj(wr_uv, z_p + dz)
+
+        ray_d = p_wr - p_sh
+        norm = float(np.linalg.norm(ray_d))
+        if norm < 1e-6:
+            return None
+        ray_d = ray_d / norm
+
+        for step in np.linspace(0.06, 3.2, 90):
+            pt = p_wr + float(step) * ray_d
+            if pt[2] <= 0.05:
+                continue
+            u = float(0.5 + fx * pt[0] / pt[2])
+            v = float(0.5 + fy * pt[1] / pt[2])
+            if not (0.0 <= u < 1.0 and 0.0 <= v < 1.0):
+                break
+            z_wall = float(self.room_z_map[int(v * 517), int(u * 517)])
+            if pt[2] >= z_wall:
+                return (u, v)
+        return None
 
     def process_frame(
         self,
@@ -177,6 +241,9 @@ class SpatialVisionEngine:
         get_level: Optional[Callable[[str], int]] = None,
     ) -> np.ndarray:
         h, w = frame.shape[:2]
+        if self.room_z_map is None:
+            self.update_room_depth(frame)
+
         infer_scale = min(1.0, 640.0 / max(w, 1))
         small = cv2.resize(frame, (int(w * infer_scale), int(h * infer_scale))) if infer_scale < 1.0 else frame
         sh_h, sh_w = small.shape[:2]
@@ -184,14 +251,18 @@ class SpatialVisionEngine:
         kpts_all, scores_all = self._pose_body(small)
         now = time.monotonic()
 
+        # Auto-refresh room depth map once if the room is completely empty and hasn't refreshed yet
         hit_entity: Optional[str] = None
         hit_point: Optional[tuple[float, float]] = None
+        wall_hit_3d: Optional[tuple[float, float]] = None
         is_fist = False
         is_pointing_pose = True
         pointing_prob: Optional[float] = None
         ray_origin: Optional[tuple[float, float]] = None
         ray_tip: Optional[tuple[float, float]] = None
+        wrist_xy: Optional[tuple[float, float]] = None
         active_shoulder_y: float = 0.5
+        chosen_arm_side: int = 1
 
         def _detect_fist(hlm: Any) -> bool:
             wrist = hlm[0]
@@ -211,14 +282,13 @@ class SpatialVisionEngine:
             max_d = float(np.max(dists)) or 1e-5
             return float(self._hand_pointing_clf.predict_proba((dists / max_d).reshape(1, -1))[0][1])
 
-        # COCO 17-keypoint indices: 5=L_sh, 6=R_sh, 7=L_el, 8=R_el, 9=L_wr, 10=R_wr, 11=L_hip, 12=R_hip
-        best_choice = None  # (score_rank, kpts_norm, sc, s_pt, e_pt, w_pt)
+        # COCO 17: 5=L_sh, 6=R_sh, 7=L_el, 8=R_el, 9=L_wr, 10=R_wr, 11=L_hip, 12=R_hip, 15=L_ank, 16=R_ank
+        best_choice = None
         for p_idx in range(len(kpts_all)):
             kp = kpts_all[p_idx] / np.array([sh_w, sh_h], dtype=np.float32)
             sc = scores_all[p_idx]
 
-            # Draw visible arm skeletons for every detected person
-            for s_i, e_i, w_i, h_i in ((5, 7, 9, 11), (6, 8, 10, 12)):
+            for side_idx, (s_i, e_i, w_i, h_i, a_i) in enumerate(((5, 7, 9, 11, 15), (6, 8, 10, 12, 16))):
                 if sc[s_i] > 0.25 and sc[e_i] > 0.25:
                     cv2.line(frame, (int(kp[s_i][0] * w), int(kp[s_i][1] * h)), (int(kp[e_i][0] * w), int(kp[e_i][1] * h)), (180, 180, 200), 2)
                 if sc[e_i] > 0.25 and sc[w_i] > 0.25:
@@ -230,26 +300,36 @@ class SpatialVisionEngine:
                 if sc[w_i] < 0.25 or sc[e_i] < 0.25 or sc[s_i] < 0.30:
                     continue
 
+                # If already ARMED, stay locked onto the exact same arm (Left vs Right) so wrist Y never jumps!
+                if self._locked_entity is not None and side_idx != self._locked_arm_side:
+                    continue
+
                 s_pt, e_pt, w_pt, hip_pt = kp[s_i], kp[e_i], kp[w_i], kp[h_i]
+                ank_pt = kp[a_i] if sc[a_i] > 0.30 else hip_pt
                 torso_h = max(0.08, float(hip_pt[1] - s_pt[1])) if sc[h_i] > 0.30 else 0.18
-                # Check elbow extension angle (shoulder->elbow vs wrist->elbow):
-                # Bent elbows ("hands up" / talking, <125 deg) are rejected; extended pointing arms (>125 deg) pass!
+
+                if self._locked_entity is not None:
+                    # While ARMED, keep tracking wrist smoothly even if elbow bends during swipe!
+                    best_choice = (-999.0, side_idx, kp, sc, s_pt, e_pt, w_pt, hip_pt, ank_pt)
+                    break
+
                 v1 = s_pt - e_pt
                 v2 = w_pt - e_pt
+                n1 = float((v1[0] ** 2 + v1[1] ** 2) ** 2) ** 0.25
                 n1 = float((v1[0] ** 2 + v1[1] ** 2) ** 0.5)
                 n2 = float((v2[0] ** 2 + v2[1] ** 2) ** 0.5)
                 cos_elbow = float((v1[0] * v2[0] + v1[1] * v2[1]) / (n1 * n2)) if (n1 > 1e-5 and n2 > 1e-5) else -1.0
-                arm_straight = cos_elbow <= -0.42  # angle >= ~115 degrees
+                arm_straight = cos_elbow <= -0.40
 
-                wrist_above_hip = float(w_pt[1]) < float(s_pt[1]) + torso_h * 0.65
+                wrist_above_hip = float(w_pt[1]) < float(s_pt[1]) + torso_h * 0.70
                 reach = float(((w_pt[0] - s_pt[0]) ** 2 + (w_pt[1] - s_pt[1]) ** 2) ** 0.5)
-                if arm_straight and wrist_above_hip and (reach > torso_h * 0.45 or float(w_pt[1]) < float(s_pt[1])):
+                if arm_straight and wrist_above_hip and (reach > torso_h * 0.42 or float(w_pt[1]) < float(s_pt[1])):
                     rank = float(w_pt[1]) - reach * 0.5
                     if best_choice is None or rank < best_choice[0]:
-                        best_choice = (rank, kp, sc, s_pt, e_pt, w_pt)
+                        best_choice = (rank, side_idx, kp, sc, s_pt, e_pt, w_pt, hip_pt, ank_pt)
 
         if best_choice is not None:
-            _, kp, sc, s_pt, e_pt, w_pt = best_choice
+            _, chosen_arm_side, kp, sc, s_pt, e_pt, w_pt, hip_pt, ank_pt = best_choice
             coco_to_mp = {5: "11", 6: "12", 7: "13", 8: "14", 9: "15", 10: "16"}
             self.landmark_buffer.append({
                 "t": time.time(),
@@ -258,10 +338,20 @@ class SpatialVisionEngine:
             })
 
             active_shoulder_y = float(s_pt[1])
+            wrist_xy = (float(w_pt[0]), float(w_pt[1]))
             ray_origin = (float(e_pt[0]), float(e_pt[1]))
-            ray_tip = (float(w_pt[0]), float(w_pt[1]))
+            ray_tip = wrist_xy
 
-            # Optional zoomed hand crop from full-res frame for fine index-finger refinement & Zenodo score
+            # 1) 3D Wall Raycast using Depth Anything V2 room map + arm foreshortening!
+            wall_hit_3d = self._raycast_3d_wall(
+                (float(s_pt[0]), float(s_pt[1])),
+                wrist_xy,
+                (float(hip_pt[0]), float(hip_pt[1])),
+                (float(ank_pt[0]), float(ank_pt[1])),
+                w / max(h, 1),
+            )
+
+            # 2) Zoomed hand crop for Zenodo Point% gate & fist check
             arm_dx = ray_tip[0] - ray_origin[0]
             arm_dy = ray_tip[1] - ray_origin[1]
             arm_len = (arm_dx * arm_dx + arm_dy * arm_dy) ** 0.5
@@ -294,6 +384,7 @@ class SpatialVisionEngine:
             if self._smooth_origin is None or (now - self._last_seen_at) > self.dropout_grace_sec:
                 self._smooth_origin = ray_origin
                 self._smooth_tip = ray_tip
+                self._smooth_wall_hit = wall_hit_3d
             else:
                 a = self.ema_alpha
                 self._smooth_origin = (
@@ -304,40 +395,56 @@ class SpatialVisionEngine:
                     a * ray_tip[0] + (1 - a) * self._smooth_tip[0],
                     a * ray_tip[1] + (1 - a) * self._smooth_tip[1],
                 )
+                if wall_hit_3d is not None:
+                    if self._smooth_wall_hit is None:
+                        self._smooth_wall_hit = wall_hit_3d
+                    else:
+                        self._smooth_wall_hit = (
+                            a * wall_hit_3d[0] + (1 - a) * self._smooth_wall_hit[0],
+                            a * wall_hit_3d[1] + (1 - a) * self._smooth_wall_hit[1],
+                        )
             self._last_seen_at = now
         elif (now - self._last_seen_at) <= self.dropout_grace_sec and self._smooth_origin and self._smooth_tip:
             ray_origin = self._smooth_origin
             ray_tip = self._smooth_tip
+            wall_hit_3d = self._smooth_wall_hit
 
         if ray_origin and ray_tip:
             s_origin = self._smooth_origin or ray_origin
             s_tip = self._smooth_tip or ray_tip
+            s_wall = self._smooth_wall_hit or wall_hit_3d
             dx = s_tip[0] - s_origin[0]
             dy = s_tip[1] - s_origin[1]
             norm = (dx * dx + dy * dy) ** 0.5
             ux, uy = (dx / norm, dy / norm) if norm > 1e-5 else (0.0, -1.0)
 
-            # Trace extended line from finger/wrist to find where the point lands on any polygon!
-            best_dist = 999.0
-            for z in self.zones:
-                pt = ray_intersects_polygon(s_tip[0], s_tip[1], ux, uy, z)
-                if pt is not None:
-                    d = ((pt[0] - s_tip[0]) ** 2 + (pt[1] - s_tip[1]) ** 2) ** 0.5
-                    if d < best_dist:
-                        best_dist = d
+            # Check 3D wall impact point FIRST (solves 3D depth foreshortening!), then fallback to 2D raycast
+            if s_wall is not None:
+                for z in self.zones:
+                    if _point_in_polygon(s_wall[0], s_wall[1], z.points):
                         hit_entity = z.entity_id
-                        hit_point = pt
+                        hit_point = s_wall
+                        break
 
-            p0 = (int(s_origin[0] * w), int(s_origin[1] * h))
-            p1 = (
-                int((hit_point[0] if hit_point else s_tip[0] + ux * 0.8) * w),
-                int((hit_point[1] if hit_point else s_tip[1] + uy * 0.8) * h),
-            )
+            if hit_entity is None:
+                best_dist = 999.0
+                for z in self.zones:
+                    pt = ray_intersects_polygon(s_tip[0], s_tip[1], ux, uy, z)
+                    if pt is not None:
+                        d = ((pt[0] - s_tip[0]) ** 2 + (pt[1] - s_tip[1]) ** 2) ** 0.5
+                        if d < best_dist:
+                            best_dist = d
+                            hit_entity = z.entity_id
+                            hit_point = pt
+
+            target_draw = hit_point or s_wall or (s_tip[0] + ux * 0.6, s_tip[1] + uy * 0.6)
+            p0 = (int(s_tip[0] * w), int(s_tip[1] * h))
+            p1 = (int(target_draw[0] * w), int(target_draw[1] * h))
             ray_color = (80, 230, 140) if hit_entity else (255, 180, 60)
             cv2.line(frame, p0, p1, ray_color, 3, cv2.LINE_AA)
-            cv2.circle(frame, (int(s_tip[0] * w), int(s_tip[1] * h)), 7, (255, 255, 255), -1)
-            if hit_point:
-                cv2.circle(frame, p1, 10, (80, 230, 140), 2)
+            cv2.circle(frame, p0, 6, (255, 255, 255), -1)
+            cv2.circle(frame, p1, 12, ray_color, 2, cv2.LINE_AA)
+            cv2.circle(frame, p1, 4, ray_color, -1, cv2.LINE_AA)
 
             if pointing_prob is not None:
                 p_color = (80, 230, 140) if is_pointing_pose else (90, 130, 255)
@@ -352,7 +459,8 @@ class SpatialVisionEngine:
                     cv2.LINE_AA,
                 )
 
-            cur_x, cur_y = s_tip[0], s_tip[1]
+            # Use pure RTMPose wrist coordinates for swipe tracking so finger-crop dropout never jumps Y!
+            track_x, track_y = wrist_xy if wrist_xy is not None else (s_tip[0], s_tip[1])
 
             if self._locked_entity is None:
                 if not is_pointing_pose:
@@ -365,21 +473,19 @@ class SpatialVisionEngine:
 
                 if hit_entity and wake_progress >= 1.0 and (now - self._last_trigger_at) >= self.cooldown_sec:
                     self._locked_entity = hit_entity
+                    self._locked_arm_side = chosen_arm_side
                     matched = next((z.name for z in self.zones if z.entity_id == hit_entity), hit_entity)
                     self._locked_name = matched
-                    self._lock_start_x = cur_x
-                    self._lock_start_y = cur_y
+                    self._lock_start_wrist_x = track_x
+                    self._lock_start_wrist_y = track_y
                     self._lock_shoulder_y = active_shoulder_y
                     self._lock_started_at = now
-                    self._drag_started = False
-                    self._last_drag_emit_at = 0.0
-                    self._last_drag_level = None
-                    self._drag_base_level = get_level(hit_entity) if get_level else 50
+                    self._lock_base_level = get_level(hit_entity) if get_level else 50
             else:
                 wake_progress = 1.0
                 lock_elapsed = now - self._lock_started_at
-                dy_move = self._lock_start_y - cur_y
-                dx_abs = abs(cur_x - self._lock_start_x)
+                dy_move = self._lock_start_wrist_y - track_y  # wrist UP = positive
+                dx_abs = abs(track_x - self._lock_start_wrist_x)
 
                 cv2.putText(
                     frame,
@@ -392,30 +498,38 @@ class SpatialVisionEngine:
                     cv2.LINE_AA,
                 )
 
-                if lock_elapsed < 0.18:
-                    self._lock_start_y = cur_y
-                    self._lock_start_x = cur_x
+                if lock_elapsed < 0.15:
+                    self._lock_start_wrist_y = track_y
+                    self._lock_start_wrist_x = track_x
                     self._lock_shoulder_y = active_shoulder_y
-                elif dx_abs > 0.22:
+                elif dx_abs > 0.25:
                     self._locked_entity = None
                     self._hover_entity = None
-                elif dy_move >= 0.055:
-                    entity = self._locked_entity
-                    self._locked_entity = None
-                    self._hover_entity = None
-                    self._last_trigger_at = now
-                    self.status["last_triggered"] = {"entity_id": entity, "action": "turn_on", "at": time.time()}
-                    if on_action:
-                        on_action(entity, "turn_on", None)
-                elif dy_move <= -0.055 and (cur_y <= self._lock_shoulder_y + 0.06 or lock_elapsed < 0.70):
-                    entity = self._locked_entity
-                    self._locked_entity = None
-                    self._hover_entity = None
-                    self._last_trigger_at = now
-                    self.status["last_triggered"] = {"entity_id": entity, "action": "turn_off", "at": time.time()}
-                    if on_action:
-                        on_action(entity, "turn_off", None)
-                elif cur_y > self._lock_shoulder_y + 0.07:
+                elif dy_move >= 0.048:
+                    # Ignore redundant open if cover is already fully open (avoids wind-up before swipe down!)
+                    if self._locked_entity.startswith("cover.") and self._lock_base_level >= 95:
+                        self._lock_start_wrist_y = track_y
+                    else:
+                        entity = self._locked_entity
+                        self._locked_entity = None
+                        self._hover_entity = None
+                        self._last_trigger_at = now
+                        self.status["last_triggered"] = {"entity_id": entity, "action": "turn_on", "at": time.time()}
+                        if on_action:
+                            on_action(entity, "turn_on", None)
+                elif dy_move <= -0.048 and (track_y <= self._lock_shoulder_y + 0.08 or lock_elapsed < 0.80):
+                    # Ignore redundant close if cover is already closed (avoids wind-up dip before swipe up!)
+                    if self._locked_entity.startswith("cover.") and self._lock_base_level <= 5:
+                        self._lock_start_wrist_y = track_y
+                    else:
+                        entity = self._locked_entity
+                        self._locked_entity = None
+                        self._hover_entity = None
+                        self._last_trigger_at = now
+                        self.status["last_triggered"] = {"entity_id": entity, "action": "turn_off", "at": time.time()}
+                        if on_action:
+                            on_action(entity, "turn_off", None)
+                elif track_y > self._lock_shoulder_y + 0.10:
                     self._locked_entity = None
                     self._hover_entity = None
                 elif not self._locked_entity.startswith("cover.") and is_fist and not self._was_fist and lock_elapsed > 0.20:
