@@ -16,8 +16,8 @@ from mediapipe.tasks.python import vision as mp_vision
 
 MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "hand_landmarker.task"
 MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
-POSE_MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "pose_landmarker_lite.task"
-POSE_MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task"
+POSE_MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "pose_landmarker_full.task"
+POSE_MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task"
 
 
 def _ensure_model(path: Path = MODEL_PATH, url: str = MODEL_URL) -> Path:
@@ -253,7 +253,7 @@ class SpatialVisionEngine:
                 shoulder, elbow, wrist = plm[best_arm[0]], plm[best_arm[1]], plm[best_arm[2]]
                 # Require intentional raised/extended arm so walking past with arms down never triggers
                 arm_raised = wrist.y <= shoulder.y + 0.14
-                if wrist.visibility > 0.40 and elbow.visibility > 0.40 and arm_raised:
+                if wrist.visibility > 0.25 and elbow.visibility > 0.25 and arm_raised:
                     ray_origin = (elbow.x, elbow.y)
                     ray_tip = (wrist.x, wrist.y)
 
@@ -372,8 +372,8 @@ class SpatialVisionEngine:
                 elif dx_abs > 0.22:
                     self._locked_entity = None
                     self._hover_entity = None
-                # Quick or deliberate UP/DOWN movement -> open_cover/turn_on (UP) or close_cover/turn_off (DOWN)
-                elif abs(dy) >= 0.065:
+                # Deliberate UP/DOWN movement -> open_cover/turn_on (UP) or close_cover/turn_off (DOWN)
+                elif abs(dy) >= 0.095:
                     entity = self._locked_entity
                     act = "turn_on" if dy > 0 else "turn_off"
                     self._locked_entity = None
@@ -382,8 +382,8 @@ class SpatialVisionEngine:
                     self.status["last_triggered"] = {"entity_id": entity, "action": act, "at": time.time()}
                     if on_action:
                         on_action(entity, act, None)
-                # Fist gesture -> toggle (only when not moving vertically, for lights/fans)
-                elif is_fist and not self._was_fist and lock_elapsed > 0.20:
+                # Fist gesture -> toggle ONLY for non-cover devices (lights/fans); covers use Up/Down
+                elif not self._locked_entity.startswith("cover.") and is_fist and not self._was_fist and lock_elapsed > 0.20:
                     entity = self._locked_entity
                     self._locked_entity = None
                     self._hover_entity = None
