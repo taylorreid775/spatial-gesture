@@ -66,6 +66,23 @@ def _get_cached_level(entity_id: str) -> int:
     return _cached_levels.get(entity_id, 50)
 
 
+async def _auto_save_event_clip(entity_id: str, action: str, event_time: float) -> None:
+    """Wait 3s after a gesture action, then save [event-3s .. event+3s] landmarks automatically."""
+    await asyncio.sleep(3.0)
+    frames = [f for f in list(vision.landmark_buffer) if f["t"] >= event_time - 3.0]
+    if not frames:
+        return
+    CLIPS_DIR.mkdir(parents=True, exist_ok=True)
+    safe_ent = "".join(c if c.isalnum() or c in "-_" else "_" for c in entity_id)
+    fname = f"auto_{action}_{safe_ent}_{int(event_time * 1000)}.json"
+    (CLIPS_DIR / fname).write_text(
+        json.dumps(
+            {"label": f"auto_{action}", "entity_id": entity_id, "event_time": event_time, "frame_count": len(frames), "frames": frames},
+            indent=2,
+        )
+    )
+
+
 def _on_gesture_action(entity_id: str, action: str, value: int | None = None) -> None:
     if _main_loop is None:
         return
@@ -78,6 +95,7 @@ def _on_gesture_action(entity_id: str, action: str, value: int | None = None) ->
         elif action == "turn_off":
             _cached_levels[entity_id] = 0
         asyncio.run_coroutine_threadsafe(ha_client.call_service(entity_id, action), _main_loop)
+        asyncio.run_coroutine_threadsafe(_auto_save_event_clip(entity_id, action, time.time()), _main_loop)
 
 
 @asynccontextmanager
