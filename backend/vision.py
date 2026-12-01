@@ -1,4 +1,4 @@
-"""Hand-ray pointing, pinch-to-toggle, and Magic Auto-Calibration vision engine."""
+"""Hand-ray pointing, target-arming, and Magic Auto-Calibration vision engine powered by RTMPose."""
 
 import asyncio
 import time
@@ -14,13 +14,12 @@ import mediapipe as mp
 import numpy as np
 from mediapipe.tasks.python import BaseOptions
 from mediapipe.tasks.python import vision as mp_vision
+from rtmlib import Body, PoseTracker
 
 from .features import extract_sequence_features
 
 MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "hand_landmarker.task"
 MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
-POSE_MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "pose_landmarker_full.task"
-POSE_MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task"
 CLF_PATH = Path(__file__).resolve().parent.parent / "models" / "gesture_clf.joblib"
 HAND_POINT_CLF_PATH = Path(__file__).resolve().parent.parent / "models" / "hand_pointing_clf.joblib"
 
@@ -36,12 +35,13 @@ def _ensure_model(path: Path = MODEL_PATH, url: str = MODEL_URL) -> Path:
 class DeviceZone:
     entity_id: str
     name: str
-    # Polygon vertices in normalized coordinates [[x, y], ...]
     points: list[list[float]] = field(default_factory=list)
     source: str = "manual"
 
     @classmethod
-    def from_rect(cls, entity_id: str, name: str, x1: float, y1: float, x2: float, y2: float, source: str = "manual") -> "DeviceZone":
+    def from_rect(
+        cls, entity_id: str, name: str, x1: float, y1: float, x2: float, y2: float, source: str = "manual"
+    ) -> "DeviceZone":
         lx, rx = min(x1, x2), max(x1, x2)
         ty, by = min(y1, y2), max(y1, y2)
         return cls(
@@ -68,10 +68,8 @@ def _point_in_polygon(x: float, y: float, pts: list[list[float]]) -> bool:
 
 
 def _ray_segment_intersect(
-    ox: float, oy: float, dx: float, dy: float,
-    x1: float, y1: float, x2: float, y2: float,
+    ox: float, oy: float, dx: float, dy: float, x1: float, y1: float, x2: float, y2: float
 ) -> Optional[float]:
-    """Return ray parameter t >= 0 where ray hits segment (x1,y1)-(x2,y2), or None."""
     sx, sy = x2 - x1, y2 - y1
     denom = dx * sy - dy * sx
     if abs(denom) < 1e-7:
@@ -85,9 +83,9 @@ def _ray_segment_intersect(
 
 
 def ray_intersects_polygon(
-    ox: float, oy: float, dx: float, dy: float, zone: DeviceZone, max_dist: float = 1.5
+    ox: float, oy: float, dx: float, dy: float, zone: DeviceZone, max_dist: float = 1.8
 ) -> Optional[tuple[float, float]]:
-    """Return closest intersection point (x, y) of normalized ray with polygon, or None."""
+    """Trace an extended ray forward from (ox, oy) along (dx, dy) to find where the point lands."""
     pts = zone.points
     if len(pts) < 3:
         return None
@@ -110,22 +108,10 @@ def ray_intersects_polygon(
 
 
 class SpatialVisionEngine:
-    """Processes camera frames for pointing rays, wake-hold, pinch triggers, and auto-calibration."""
+    """Overhead/multi-angle spatial pointing engine using RTMPose (Apache 2.0) + MediaPipe Hand Crop."""
 
     def __init__(self) -> None:
         hand_model = _ensure_model(MODEL_PATH, MODEL_URL)
-        pose_model = _ensure_model(POSE_MODEL_PATH, POSE_MODEL_URL)
-        self._landmarker = mp_vision.HandLandmarker.create_from_options(
-            mp_vision.HandLandmarkerOptions(
-                base_options=BaseOptions(model_asset_path=str(hand_model)),
-                running_mode=mp_vision.RunningMode.IMAGE,
-                num_hands=1,
-                min_hand_detection_confidence=0.60,
-                min_hand_presence_confidence=0.60,
-                min_tracking_confidence=0.55,
-            )
-        )
-        # Lower-threshold detector used ONLY inside a Pose-verified wrist crop
         self._crop_landmarker = mp_vision.HandLandmarker.create_from_options(
             mp_vision.HandLandmarkerOptions(
                 base_options=BaseOptions(model_asset_path=str(hand_model)),
@@ -136,23 +122,21 @@ class SpatialVisionEngine:
                 min_tracking_confidence=0.35,
             )
         )
-        self._pose = mp_vision.PoseLandmarker.create_from_options(
-            mp_vision.PoseLandmarkerOptions(
-                base_options=BaseOptions(model_asset_path=str(pose_model)),
-                running_mode=mp_vision.RunningMode.IMAGE,
-                num_poses=3,
-                min_pose_detection_confidence=0.55,
-                min_pose_presence_confidence=0.55,
-                min_tracking_confidence=0.50,
-            )
+        # RTMPose COCO-trained multi-person tracker (~39ms avg on CPU, handles steep overhead CCTV angles)
+        self._pose_tracker = PoseTracker(
+            Body,
+            det_frequency=5,
+            mode="lightweight",
+            backend="onnxruntime",
+            device="cpu",
         )
+
         self.zones: list[DeviceZone] = []
         self.wake_hold_sec: float = 0.30
         self.cooldown_sec: float = 2.00
         self.dropout_grace_sec: float = 0.30
         self.ema_alpha: float = 0.50
 
-        # Rolling 15s buffer of 2D + 3D landmarks for scikit-learn dataset export
         self.landmark_buffer: deque[dict[str, Any]] = deque(maxlen=300)
         self._gesture_clf = joblib.load(CLF_PATH) if CLF_PATH.exists() else None
         self._hand_pointing_clf = joblib.load(HAND_POINT_CLF_PATH) if HAND_POINT_CLF_PATH.exists() else None
@@ -165,7 +149,6 @@ class SpatialVisionEngine:
         self._smooth_tip: Optional[tuple[float, float]] = None
         self._last_seen_at: float = 0.0
 
-        # Target-lock & whole-hand action state (pinch-free!)
         self._locked_entity: Optional[str] = None
         self._locked_name: str = ""
         self._lock_start_y: float = 0.0
@@ -192,17 +175,12 @@ class SpatialVisionEngine:
         on_action: Optional[Callable[[str, str, Optional[int]], Any]] = None,
         get_level: Optional[Callable[[str], int]] = None,
     ) -> np.ndarray:
-        """Annotate frame with hand ray, zones, and update gesture state machine."""
         h, w = frame.shape[:2]
-        # Downscale full-frame inference to max 1280px wide for crispness without 4K overload.
-        infer_scale = min(1.0, 1280.0 / max(w, 1))
-        if infer_scale < 1.0:
-            small = cv2.resize(frame, (int(w * infer_scale), int(h * infer_scale)))
-        else:
-            small = frame
-        rgb_small = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
-        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_small)
-        results = self._landmarker.detect(mp_image)
+        infer_scale = min(1.0, 960.0 / max(w, 1))
+        small = cv2.resize(frame, (int(w * infer_scale), int(h * infer_scale))) if infer_scale < 1.0 else frame
+        sh_h, sh_w = small.shape[:2]
+
+        kpts_all, scores_all = self._pose_tracker(small)
         now = time.monotonic()
 
         hit_entity: Optional[str] = None
@@ -214,114 +192,96 @@ class SpatialVisionEngine:
         ray_tip: Optional[tuple[float, float]] = None
         active_shoulder_y: float = 0.5
 
+        def _detect_fist(hlm: Any) -> bool:
+            wrist = hlm[0]
+            curled = sum(
+                1
+                for tip_i, mcp_i in ((8, 5), (12, 9), (16, 13), (20, 17))
+                if ((hlm[tip_i].x - wrist.x) ** 2 + (hlm[tip_i].y - wrist.y) ** 2)
+                < ((hlm[mcp_i].x - wrist.x) ** 2 + (hlm[mcp_i].y - wrist.y) ** 2) * 1.15
+            )
+            return curled >= 3
+
         def _hand_pointing_prob(hlm: Any) -> float:
             if self._hand_pointing_clf is None:
                 return 1.0
             wx, wy = hlm[0].x, hlm[0].y
             dists = np.array([((pt.x - wx) ** 2 + (pt.y - wy) ** 2) ** 0.5 for pt in hlm], dtype=np.float32)
             max_d = float(np.max(dists)) or 1e-5
-            feats = (dists / max_d).reshape(1, -1)
-            return float(self._hand_pointing_clf.predict_proba(feats)[0][1])
+            return float(self._hand_pointing_clf.predict_proba((dists / max_d).reshape(1, -1))[0][1])
 
-        def _detect_fist(hlm: Any) -> bool:
-            # Closed fist: index, middle, ring, pinky tips are closer to wrist (0) than their MCP knuckles
-            wrist = hlm[0]
-            curled = 0
-            for tip_i, mcp_i in ((8, 5), (12, 9), (16, 13), (20, 17)):
-                d_tip = (hlm[tip_i].x - wrist.x) ** 2 + (hlm[tip_i].y - wrist.y) ** 2
-                d_mcp = (hlm[mcp_i].x - wrist.x) ** 2 + (hlm[mcp_i].y - wrist.y) ** 2
-                if d_tip < d_mcp * 1.15:
-                    curled += 1
-            return curled >= 3
+        # COCO 17-keypoint indices: 5=L_sh, 6=R_sh, 7=L_el, 8=R_el, 9=L_wr, 10=R_wr, 11=L_hip, 12=R_hip
+        best_choice = None  # (score_rank, kpts_norm, sc, s_pt, e_pt, w_pt)
+        for p_idx in range(len(kpts_all)):
+            kp = kpts_all[p_idx] / np.array([sh_w, sh_h], dtype=np.float32)
+            sc = scores_all[p_idx]
 
-        if results.hand_landmarks:
-            lm = results.hand_landmarks[0]
-            ray_origin = (lm[5].x, lm[5].y)
-            ray_tip = (lm[8].x, lm[8].y)
-            is_fist = _detect_fist(lm)
-            pointing_prob = _hand_pointing_prob(lm)
-            is_pointing_pose = pointing_prob >= 0.50
-        else:
-            # Across-the-room fallback: PoseLandmarker finds raised arm, then crops hand for finger ray & fist
-            pose_res = self._pose.detect(mp_image)
-            if pose_res.pose_landmarks:
-                # Support multiple people in the room: draw all skeletons and pick the most raised arm
-                best_choice = None  # (wrist.y, plm, pwlm, shoulder, elbow, wrist)
-                for p_idx, plm in enumerate(pose_res.pose_landmarks):
-                    # Side-profile safe torso check: at least ONE shoulder + ONE hip clearly visible,
-                    # plus realistic torso span (>10% frame height) to reject armchair ghosts.
-                    sh_vis = max(plm[11].visibility, plm[12].visibility)
-                    hip_vis = max(plm[23].visibility, plm[24].visibility)
-                    sh_y = plm[11].y if plm[11].visibility >= plm[12].visibility else plm[12].y
-                    hip_y = plm[23].y if plm[23].visibility >= plm[24].visibility else plm[24].y
-                    torso_ok = sh_vis > 0.55 and hip_vis > 0.45 and (hip_y - sh_y) > 0.08
-                    if not torso_ok:
-                        continue
-                    pwlm = pose_res.pose_world_landmarks[p_idx] if pose_res.pose_world_landmarks and p_idx < len(pose_res.pose_world_landmarks) else None
-                    for s_i, e_i, w_i in ((11, 13, 15), (12, 14, 16)):
-                        s_pt, e_pt, w_pt = plm[s_i], plm[e_i], plm[w_i]
-                        in_frame = (0.0 <= w_pt.x <= 1.0 and 0.0 <= w_pt.y <= 1.0 and 0.0 <= e_pt.x <= 1.0 and 0.0 <= e_pt.y <= 1.0)
-                        if not in_frame:
-                            continue
-                        if s_pt.visibility > 0.30 and e_pt.visibility > 0.30:
-                            cv2.line(frame, (int(s_pt.x * w), int(s_pt.y * h)), (int(e_pt.x * w), int(e_pt.y * h)), (180, 180, 200), 2)
-                        if e_pt.visibility > 0.30 and w_pt.visibility > 0.30:
-                            cv2.line(frame, (int(e_pt.x * w), int(e_pt.y * h)), (int(w_pt.x * w), int(w_pt.y * h)), (180, 180, 200), 2)
-                        for pt in (s_pt, e_pt, w_pt):
-                            if pt.visibility > 0.30:
-                                cv2.circle(frame, (int(pt.x * w), int(pt.y * h)), 4, (255, 210, 80), -1)
+            # Draw visible arm skeletons for every detected person
+            for s_i, e_i, w_i, h_i in ((5, 7, 9, 11), (6, 8, 10, 12)):
+                if sc[s_i] > 0.35 and sc[e_i] > 0.35:
+                    cv2.line(frame, (int(kp[s_i][0] * w), int(kp[s_i][1] * h)), (int(kp[e_i][0] * w), int(kp[e_i][1] * h)), (180, 180, 200), 2)
+                if sc[e_i] > 0.35 and sc[w_i] > 0.35:
+                    cv2.line(frame, (int(kp[e_i][0] * w), int(kp[e_i][1] * h)), (int(kp[w_i][0] * w), int(kp[w_i][1] * h)), (180, 180, 200), 2)
+                for j in (s_i, e_i, w_i):
+                    if sc[j] > 0.35:
+                        cv2.circle(frame, (int(kp[j][0] * w), int(kp[j][1] * h)), 4, (255, 210, 80), -1)
 
-                        arm_raised = w_pt.y <= s_pt.y + 0.12
-                        if w_pt.visibility > 0.25 and e_pt.visibility > 0.25 and arm_raised:
-                            if best_choice is None or w_pt.y < best_choice[0]:
-                                best_choice = (w_pt.y, plm, pwlm, s_pt, e_pt, w_pt)
+                if sc[w_i] < 0.40 or sc[e_i] < 0.40 or sc[s_i] < 0.35:
+                    continue
 
-                if best_choice is not None:
-                    _, plm, pwlm, shoulder, elbow, wrist = best_choice
-                    arm_indices = (11, 12, 13, 14, 15, 16, 19, 20)
-                    self.landmark_buffer.append({
-                        "t": time.time(),
-                        "pose_2d": {str(i): [round(plm[i].x, 4), round(plm[i].y, 4), round(plm[i].visibility, 3)] for i in arm_indices},
-                        "pose_3d": (
-                            {str(i): [round(pwlm[i].x, 4), round(pwlm[i].y, 4), round(pwlm[i].z, 4)] for i in arm_indices}
-                            if pwlm else None
-                        ),
-                    })
-                    active_shoulder_y = shoulder.y
-                    ray_origin = (elbow.x, elbow.y)
-                    ray_tip = (wrist.x, wrist.y)
+                s_pt, e_pt, w_pt, hip_pt = kp[s_i], kp[e_i], kp[w_i], kp[h_i]
+                torso_h = max(0.08, float(hip_pt[1] - s_pt[1])) if sc[h_i] > 0.30 else 0.18
+                # Intentional arm raise/extension: wrist above lower torso AND extended away from hip/side
+                wrist_above_hip = float(w_pt[1]) < float(s_pt[1]) + torso_h * 0.65
+                reach = float(((w_pt[0] - s_pt[0]) ** 2 + (w_pt[1] - s_pt[1]) ** 2) ** 0.5)
+                if wrist_above_hip and (reach > torso_h * 0.45 or float(w_pt[1]) < float(s_pt[1])):
+                    rank = float(w_pt[1]) - reach * 0.5
+                    if best_choice is None or rank < best_choice[0]:
+                        best_choice = (rank, kp, sc, s_pt, e_pt, w_pt)
 
-                    arm_dx = wrist.x - elbow.x
-                    arm_dy = wrist.y - elbow.y
-                    arm_len = (arm_dx * arm_dx + arm_dy * arm_dy) ** 0.5
-                    fwd_x = wrist.x + arm_dx * 0.45
-                    fwd_y = wrist.y + arm_dy * 0.45
-                    cx, cy = int(fwd_x * w), int(fwd_y * h)
-                    half = max(56, int(min(h, w) * 0.09))
-                    x1, y1 = max(0, cx - half), max(0, cy - half)
-                    x2, y2 = min(w, cx + half), min(h, cy + half)
-                    if x2 - x1 > 20 and y2 - y1 > 20:
-                        crop = cv2.cvtColor(cv2.resize(frame[y1:y2, x1:x2], (256, 256)), cv2.COLOR_BGR2RGB)
-                        crop_res = self._crop_landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=crop))
-                        if crop_res.hand_landmarks:
-                            hlm = crop_res.hand_landmarks[0]
-                            cw, ch = (x2 - x1), (y2 - y1)
-                            cand_origin = ((x1 + hlm[5].x * cw) / w, (y1 + hlm[5].y * ch) / h)
-                            cand_tip = ((x1 + hlm[8].x * cw) / w, (y1 + hlm[8].y * ch) / h)
-                            h_dx = cand_tip[0] - cand_origin[0]
-                            h_dy = cand_tip[1] - cand_origin[1]
-                            h_len = (h_dx * h_dx + h_dy * h_dy) ** 0.5
-                            # Reject crop hallucinations (e.g. hair/head) that point backwards against the forearm!
-                            cos_sim = ((arm_dx * h_dx + arm_dy * h_dy) / (arm_len * h_len)) if (arm_len > 1e-5 and h_len > 1e-5) else 1.0
-                            if cos_sim > 0.15:
-                                ray_origin = cand_origin
-                                ray_tip = cand_tip
-                                is_fist = _detect_fist(hlm)
-                                pointing_prob = _hand_pointing_prob(hlm)
-                                is_pointing_pose = pointing_prob >= 0.50
+        if best_choice is not None:
+            _, kp, sc, s_pt, e_pt, w_pt = best_choice
+            coco_to_mp = {5: "11", 6: "12", 7: "13", 8: "14", 9: "15", 10: "16"}
+            self.landmark_buffer.append({
+                "t": time.time(),
+                "pose_2d": {mp_k: [round(float(kp[c_k][0]), 4), round(float(kp[c_k][1]), 4), round(float(sc[c_k]), 3)] for c_k, mp_k in coco_to_mp.items()},
+                "pose_3d": None,
+            })
+
+            active_shoulder_y = float(s_pt[1])
+            ray_origin = (float(e_pt[0]), float(e_pt[1]))
+            ray_tip = (float(w_pt[0]), float(w_pt[1]))
+
+            # Optional zoomed hand crop from full-res frame for fine index-finger refinement & Zenodo score
+            arm_dx = ray_tip[0] - ray_origin[0]
+            arm_dy = ray_tip[1] - ray_origin[1]
+            arm_len = (arm_dx * arm_dx + arm_dy * arm_dy) ** 0.5
+            fwd_x = ray_tip[0] + arm_dx * 0.35
+            fwd_y = ray_tip[1] + arm_dy * 0.35
+            cx, cy = int(fwd_x * w), int(fwd_y * h)
+            half = max(56, int(min(h, w) * 0.09))
+            x1, y1 = max(0, cx - half), max(0, cy - half)
+            x2, y2 = min(w, cx + half), min(h, cy + half)
+            if x2 - x1 > 20 and y2 - y1 > 20:
+                crop = cv2.cvtColor(cv2.resize(frame[y1:y2, x1:x2], (256, 256)), cv2.COLOR_BGR2RGB)
+                crop_res = self._crop_landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=crop))
+                if crop_res.hand_landmarks:
+                    hlm = crop_res.hand_landmarks[0]
+                    cw, ch = (x2 - x1), (y2 - y1)
+                    cand_origin = ((x1 + hlm[5].x * cw) / w, (y1 + hlm[5].y * ch) / h)
+                    cand_tip = ((x1 + hlm[8].x * cw) / w, (y1 + hlm[8].y * ch) / h)
+                    h_dx = cand_tip[0] - cand_origin[0]
+                    h_dy = cand_tip[1] - cand_origin[1]
+                    h_len = (h_dx * h_dx + h_dy * h_dy) ** 0.5
+                    cos_sim = ((arm_dx * h_dx + arm_dy * h_dy) / (arm_len * h_len)) if (arm_len > 1e-5 and h_len > 1e-5) else 1.0
+                    if cos_sim > 0.25:
+                        ray_origin = cand_origin
+                        ray_tip = cand_tip
+                        is_fist = _detect_fist(hlm)
+                        pointing_prob = _hand_pointing_prob(hlm)
+                        is_pointing_pose = pointing_prob >= 0.45
 
         if ray_origin and ray_tip:
-            # Smooth ray endpoints with EMA to eliminate jitter at distance
             if self._smooth_origin is None or (now - self._last_seen_at) > self.dropout_grace_sec:
                 self._smooth_origin = ray_origin
                 self._smooth_tip = ray_tip
@@ -337,7 +297,6 @@ class SpatialVisionEngine:
                 )
             self._last_seen_at = now
         elif (now - self._last_seen_at) <= self.dropout_grace_sec and self._smooth_origin and self._smooth_tip:
-            # Hold last ray briefly across 1-4 frame MediaPipe dropouts
             ray_origin = self._smooth_origin
             ray_tip = self._smooth_tip
 
@@ -349,6 +308,7 @@ class SpatialVisionEngine:
             norm = (dx * dx + dy * dy) ** 0.5
             ux, uy = (dx / norm, dy / norm) if norm > 1e-5 else (0.0, -1.0)
 
+            # Trace extended line from finger/wrist to find where the point lands on any polygon!
             best_dist = 999.0
             for z in self.zones:
                 pt = ray_intersects_polygon(s_tip[0], s_tip[1], ux, uy, z)
@@ -361,8 +321,8 @@ class SpatialVisionEngine:
 
             p0 = (int(s_origin[0] * w), int(s_origin[1] * h))
             p1 = (
-                int((hit_point[0] if hit_point else s_tip[0] + ux * 0.6) * w),
-                int((hit_point[1] if hit_point else s_tip[1] + uy * 0.6) * h),
+                int((hit_point[0] if hit_point else s_tip[0] + ux * 0.8) * w),
+                int((hit_point[1] if hit_point else s_tip[1] + uy * 0.8) * h),
             )
             ray_color = (80, 230, 140) if hit_entity else (255, 180, 60)
             cv2.line(frame, p0, p1, ray_color, 3, cv2.LINE_AA)
@@ -385,7 +345,6 @@ class SpatialVisionEngine:
 
             cur_x, cur_y = s_tip[0], s_tip[1]
 
-            # 1) If not locked yet, aim at a zone for `wake_hold_sec` (0.30s) to lock on
             if self._locked_entity is None:
                 if not is_pointing_pose:
                     hit_entity = None
@@ -408,13 +367,11 @@ class SpatialVisionEngine:
                     self._last_drag_level = None
                     self._drag_base_level = get_level(hit_entity) if get_level else 50
             else:
-                # 2) Locked onto target: whole-hand UP/DOWN, quick flick, Fist, or Dwell!
                 wake_progress = 1.0
                 lock_elapsed = now - self._lock_started_at
-                dy = self._lock_start_y - cur_y  # hand UP = positive
+                dy_move = self._lock_start_y - cur_y
                 dx_abs = abs(cur_x - self._lock_start_x)
 
-                # Draw ARMED badge on frame
                 cv2.putText(
                     frame,
                     f"ARMED: {self._locked_name}",
@@ -426,37 +383,14 @@ class SpatialVisionEngine:
                     cv2.LINE_AA,
                 )
 
-                # Optional ML classifier prediction on recent 3D body-normalized frames
-                ml_action: Optional[str] = None
-                if self._gesture_clf is not None and lock_elapsed >= 0.25 and len(self.landmark_buffer) >= 12:
-                    recent_3d = [f["pose_3d"] for f in list(self.landmark_buffer)[-12:] if f.get("pose_3d")]
-                    if len(recent_3d) >= 6:
-                        feats = extract_sequence_features(recent_3d).reshape(1, -1)
-                        probs = self._gesture_clf.predict_proba(feats)[0]
-                        best_i = int(np.argmax(probs))
-                        best_lbl = str(self._gesture_clf.classes_[best_i])
-                        if probs[best_i] >= 0.72 and best_lbl in {"swipe_up", "swipe_down"}:
-                            ml_action = "turn_on" if best_lbl == "swipe_up" else "turn_off"
-
-                # 0.18s settle buffer after arming so residual arm-raise motion doesn't misfire
                 if lock_elapsed < 0.18:
                     self._lock_start_y = cur_y
                     self._lock_start_x = cur_x
                     self._lock_shoulder_y = active_shoulder_y
-                elif ml_action is not None:
-                    entity = self._locked_entity
-                    self._locked_entity = None
-                    self._hover_entity = None
-                    self._last_trigger_at = now
-                    self.status["last_triggered"] = {"entity_id": entity, "action": ml_action, "at": time.time()}
-                    if on_action:
-                        on_action(entity, ml_action, None)
-                # Sideways pull cancels lock cleanly
                 elif dx_abs > 0.22:
                     self._locked_entity = None
                     self._hover_entity = None
-                # Swipe UP -> turn_on (0.055 works cleanly at 5m in 0.5x wide-angle)
-                elif dy >= 0.055:
+                elif dy_move >= 0.055:
                     entity = self._locked_entity
                     self._locked_entity = None
                     self._hover_entity = None
@@ -464,8 +398,7 @@ class SpatialVisionEngine:
                     self.status["last_triggered"] = {"entity_id": entity, "action": "turn_on", "at": time.time()}
                     if on_action:
                         on_action(entity, "turn_on", None)
-                # Swipe DOWN -> turn_off ONLY if it's a deliberate gesture (not slowly dropping arm below shoulder)
-                elif dy <= -0.055 and (cur_y <= self._lock_shoulder_y + 0.06 or lock_elapsed < 0.70):
+                elif dy_move <= -0.055 and (cur_y <= self._lock_shoulder_y + 0.06 or lock_elapsed < 0.70):
                     entity = self._locked_entity
                     self._locked_entity = None
                     self._hover_entity = None
@@ -473,11 +406,9 @@ class SpatialVisionEngine:
                     self.status["last_triggered"] = {"entity_id": entity, "action": "turn_off", "at": time.time()}
                     if on_action:
                         on_action(entity, "turn_off", None)
-                # Slowly dropping arm below shoulder -> disarm cleanly without firing turn_off
                 elif cur_y > self._lock_shoulder_y + 0.07:
                     self._locked_entity = None
                     self._hover_entity = None
-                # Fist gesture -> toggle ONLY for non-cover devices (lights/fans); covers use Up/Down
                 elif not self._locked_entity.startswith("cover.") and is_fist and not self._was_fist and lock_elapsed > 0.20:
                     entity = self._locked_entity
                     self._locked_entity = None
@@ -516,7 +447,6 @@ async def auto_calibrate_light(
     entity_id: str,
     name: str,
 ) -> Optional[DeviceZone]:
-    """Pulse a light ON/OFF/ON/OFF and isolate the core brightness-delta cluster."""
     on_frames: list[np.ndarray] = []
     off_frames: list[np.ndarray] = []
 
@@ -577,7 +507,6 @@ async def auto_calibrate_cover(
     entity_id: str,
     name: str,
 ) -> Optional[DeviceZone]:
-    """Jog a blind/cover briefly (~1.6s), merge all panel motion contours, and return to exact start."""
     info = await get_state_info(entity_id)
     start_state = info.get("state", "open")
     start_pos = info.get("position")
@@ -602,7 +531,6 @@ async def auto_calibrate_cover(
         prev_gray = gray
     await call_service(entity_id, "stop_cover")
 
-    # Return to exact starting position (limit switch if fully open/closed, or exact position if partial)
     await asyncio.sleep(0.25)
     if start_pos is not None and 5 < int(start_pos) < 95:
         await set_cover_position(entity_id, int(start_pos))
@@ -613,16 +541,13 @@ async def auto_calibrate_cover(
     if max_val < 25.0:
         return DeviceZone.from_rect(entity_id, name, 0.20, 0.15, 0.65, 0.65, source="auto-fallback")
 
-    # Keep top 35% of motion energy and bridge gaps across window mullions
     thresh = (motion_accum >= max_val * 0.35).astype(np.uint8) * 255
     thresh = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, np.ones((25, 25), np.uint8))
 
     contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     h, w = motion_accum.shape[:2]
     min_area = h * w * 0.002
-    sig_pts = [c for c in contours if cv2.contourArea(c) >= min_area]
-    if not sig_pts:
-        sig_pts = contours
+    sig_pts = [c for c in contours if cv2.contourArea(c) >= min_area] or contours
     if not sig_pts:
         return None
 
