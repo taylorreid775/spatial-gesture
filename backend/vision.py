@@ -143,6 +143,15 @@ class SpatialVisionEngine:
         self._smooth_tip: Optional[tuple[float, float]] = None
         self._last_seen_at: float = 0.0
 
+        # Pinch-drag & swipe state
+        self._locked_entity: Optional[str] = None
+        self._pinch_start_y: float = 0.0
+        self._pinch_start_at: float = 0.0
+        self._drag_started: bool = False
+        self._drag_base_level: int = 50
+        self._last_drag_emit_at: float = 0.0
+        self._last_drag_level: Optional[int] = None
+
         self.status: dict[str, Any] = {
             "hand_detected": False,
             "hovered_entity": None,
@@ -154,7 +163,8 @@ class SpatialVisionEngine:
     def process_frame(
         self,
         frame: np.ndarray,
-        on_trigger: Optional[Callable[[str], None]] = None,
+        on_action: Optional[Callable[[str, str, Optional[int]], Any]] = None,
+        get_level: Optional[Callable[[str], int]] = None,
     ) -> np.ndarray:
         """Annotate frame with hand ray, zones, and update gesture state machine."""
         h, w = frame.shape[:2]
@@ -266,6 +276,9 @@ class SpatialVisionEngine:
             held_sec = (now - self._hover_started_at) if hit_entity else 0.0
             wake_progress = min(1.0, held_sec / self.wake_hold_sec) if hit_entity else 0.0
 
+            cur_y = s_tip[1]
+
+            # Start pinch session when armed
             if (
                 hit_entity
                 and wake_progress >= 1.0
@@ -273,20 +286,64 @@ class SpatialVisionEngine:
                 and not self._was_pinching
                 and (now - self._last_trigger_at) >= self.cooldown_sec
             ):
+                self._locked_entity = hit_entity
+                self._pinch_start_y = cur_y
+                self._pinch_start_at = now
+                self._drag_started = False
+                self._last_drag_emit_at = 0.0
+                self._last_drag_level = None
+                self._drag_base_level = get_level(hit_entity) if get_level else 50
+
+            # Active pinch-drag (while holding pinch on locked entity)
+            if self._locked_entity and is_pinching:
+                dy = self._pinch_start_y - cur_y  # moving hand UP = positive
+                pinch_elapsed = now - self._pinch_start_at
+                if abs(dy) > 0.035 or pinch_elapsed > 0.30:
+                    self._drag_started = True
+                    # Map full +/-25% of frame height to 0..100%
+                    target_level = max(0, min(100, round(self._drag_base_level + dy * 400)))
+                    if (now - self._last_drag_emit_at) >= 0.28 and target_level != self._last_drag_level:
+                        self._last_drag_emit_at = now
+                        self._last_drag_level = target_level
+                        if on_action:
+                            on_action(self._locked_entity, "set_level", target_level)
+
+                    # Draw live vertical level HUD next to hand
+                    hx, hy = int(s_tip[0] * w), int(cur_y * h)
+                    cv2.rectangle(frame, (hx + 20, hy - 50), (hx + 36, hy + 50), (40, 44, 56), -1)
+                    fill_h = int(target_level)
+                    cv2.rectangle(frame, (hx + 20, hy + 50 - fill_h), (hx + 36, hy + 50), (80, 230, 140), -1)
+                    cv2.putText(frame, f"{target_level}%", (hx + 44, hy + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+
+            # Pinch released -> check quick swipe up/down OR quick toggle
+            if self._locked_entity and not is_pinching and self._was_pinching:
+                dy = self._pinch_start_y - cur_y
+                pinch_elapsed = now - self._pinch_start_at
+                entity = self._locked_entity
+                self._locked_entity = None
                 self._last_trigger_at = now
-                self.status["last_triggered"] = {"entity_id": hit_entity, "at": time.time()}
-                if on_trigger:
-                    on_trigger(hit_entity)
+
+                if pinch_elapsed < 0.45 and abs(dy) >= 0.07:
+                    # Quick swipe up = full open/on, quick swipe down = full close/off
+                    act = "turn_on" if dy > 0 else "turn_off"
+                    self.status["last_triggered"] = {"entity_id": entity, "action": act, "at": time.time()}
+                    if on_action:
+                        on_action(entity, act, None)
+                elif not self._drag_started:
+                    self.status["last_triggered"] = {"entity_id": entity, "action": "toggle", "at": time.time()}
+                    if on_action:
+                        on_action(entity, "toggle", None)
 
             self._was_pinching = is_pinching
             self.status.update({
                 "hand_detected": True,
-                "hovered_entity": hit_entity,
-                "wake_progress": round(wake_progress, 2),
+                "hovered_entity": self._locked_entity or hit_entity,
+                "wake_progress": 1.0 if self._locked_entity else round(wake_progress, 2),
                 "is_pinching": is_pinching,
             })
         else:
             self._hover_entity = None
+            self._locked_entity = None
             self._was_pinching = False
             self.status.update({
                 "hand_detected": False,

@@ -58,9 +58,25 @@ def save_zones() -> None:
     ZONES_PATH.write_text(json.dumps([asdict(z) for z in vision.zones], indent=2))
 
 
-def _on_gesture_trigger(entity_id: str) -> None:
-    if _main_loop is not None:
-        asyncio.run_coroutine_threadsafe(ha_client.call_service(entity_id, "toggle"), _main_loop)
+_cached_levels: dict[str, int] = {}
+
+
+def _get_cached_level(entity_id: str) -> int:
+    return _cached_levels.get(entity_id, 50)
+
+
+def _on_gesture_action(entity_id: str, action: str, value: int | None = None) -> None:
+    if _main_loop is None:
+        return
+    if action == "set_level" and value is not None:
+        _cached_levels[entity_id] = value
+        asyncio.run_coroutine_threadsafe(ha_client.set_level(entity_id, value), _main_loop)
+    else:
+        if action == "turn_on":
+            _cached_levels[entity_id] = 100
+        elif action == "turn_off":
+            _cached_levels[entity_id] = 0
+        asyncio.run_coroutine_threadsafe(ha_client.call_service(entity_id, action), _main_loop)
 
 
 @asynccontextmanager
@@ -101,7 +117,7 @@ def _mjpeg_generator():
         if frame is None:
             frame = _placeholder_frame(camera.last_error or "Waiting for camera frame...")
         else:
-            frame = vision.process_frame(frame, on_trigger=_on_gesture_trigger)
+            frame = vision.process_frame(frame, on_action=_on_gesture_action, get_level=_get_cached_level)
 
         # Cap MJPEG stream width to 1280px so 4K cameras don't saturate CPU/browser
         fh, fw = frame.shape[:2]

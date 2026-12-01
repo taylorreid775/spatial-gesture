@@ -76,6 +76,60 @@ class HomeAssistantClient:
                 "position": data.get("attributes", {}).get("current_position"),
             }
 
+    async def get_level(self, entity_id: str) -> int:
+        """Return current cover position (0-100) or light brightness_pct (0-100)."""
+        if self.is_demo:
+            st = self._demo_states.get(entity_id, "off")
+            return 100 if st in {"on", "open"} else 0
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(f"{self.base_url}/api/states/{entity_id}", headers=self._headers())
+            resp.raise_for_status()
+            data = resp.json()
+        attrs = data.get("attributes", {})
+        if entity_id.startswith("cover."):
+            pos = attrs.get("current_position")
+            if pos is not None:
+                return int(pos)
+            return 100 if data.get("state") == "open" else 0
+        if entity_id.startswith("light."):
+            bri = attrs.get("brightness")
+            if bri is not None:
+                return max(0, min(100, round(int(bri) * 100 / 255)))
+            return 100 if data.get("state") == "on" else 0
+        return 100 if data.get("state") == "on" else 0
+
+    async def set_level(self, entity_id: str, level_pct: int) -> dict[str, Any]:
+        """Set cover position (0-100) or light brightness_pct (0-100)."""
+        level_pct = max(0, min(100, int(level_pct)))
+        if self.is_demo:
+            if entity_id.startswith("cover."):
+                self._demo_states[entity_id] = "open" if level_pct > 0 else "closed"
+            else:
+                self._demo_states[entity_id] = "on" if level_pct > 0 else "off"
+            return {"demo": True, "entity_id": entity_id, "level": level_pct}
+
+        domain = entity_id.split(".")[0]
+        if domain == "cover":
+            if level_pct >= 98:
+                return await self.call_service(entity_id, "turn_on")
+            if level_pct <= 2:
+                return await self.call_service(entity_id, "turn_off")
+            return await self.set_cover_position(entity_id, level_pct)
+
+        if domain == "light":
+            if level_pct <= 2:
+                return await self.call_service(entity_id, "turn_off")
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.post(
+                    f"{self.base_url}/api/services/light/turn_on",
+                    headers=self._headers(),
+                    json={"entity_id": entity_id, "brightness_pct": level_pct},
+                )
+                resp.raise_for_status()
+                return {"demo": False, "entity_id": entity_id, "brightness_pct": level_pct}
+
+        return await self.call_service(entity_id, "turn_on" if level_pct > 50 else "turn_off")
+
     async def set_cover_position(self, entity_id: str, position: int) -> dict[str, Any]:
         if self.is_demo:
             return {"demo": True, "entity_id": entity_id, "position": position}
