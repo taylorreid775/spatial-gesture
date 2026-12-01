@@ -216,23 +216,31 @@ class SpatialVisionEngine:
 
             # Draw visible arm skeletons for every detected person
             for s_i, e_i, w_i, h_i in ((5, 7, 9, 11), (6, 8, 10, 12)):
-                if sc[s_i] > 0.35 and sc[e_i] > 0.35:
+                if sc[s_i] > 0.25 and sc[e_i] > 0.25:
                     cv2.line(frame, (int(kp[s_i][0] * w), int(kp[s_i][1] * h)), (int(kp[e_i][0] * w), int(kp[e_i][1] * h)), (180, 180, 200), 2)
-                if sc[e_i] > 0.35 and sc[w_i] > 0.35:
+                if sc[e_i] > 0.25 and sc[w_i] > 0.25:
                     cv2.line(frame, (int(kp[e_i][0] * w), int(kp[e_i][1] * h)), (int(kp[w_i][0] * w), int(kp[w_i][1] * h)), (180, 180, 200), 2)
                 for j in (s_i, e_i, w_i):
-                    if sc[j] > 0.35:
+                    if sc[j] > 0.25:
                         cv2.circle(frame, (int(kp[j][0] * w), int(kp[j][1] * h)), 4, (255, 210, 80), -1)
 
-                if sc[w_i] < 0.40 or sc[e_i] < 0.40 or sc[s_i] < 0.35:
+                if sc[w_i] < 0.25 or sc[e_i] < 0.25 or sc[s_i] < 0.30:
                     continue
 
                 s_pt, e_pt, w_pt, hip_pt = kp[s_i], kp[e_i], kp[w_i], kp[h_i]
                 torso_h = max(0.08, float(hip_pt[1] - s_pt[1])) if sc[h_i] > 0.30 else 0.18
-                # Intentional arm raise/extension: wrist above lower torso AND extended away from hip/side
+                # Check elbow extension angle (shoulder->elbow vs wrist->elbow):
+                # Bent elbows ("hands up" / talking, <125 deg) are rejected; extended pointing arms (>125 deg) pass!
+                v1 = s_pt - e_pt
+                v2 = w_pt - e_pt
+                n1 = float((v1[0] ** 2 + v1[1] ** 2) ** 0.5)
+                n2 = float((v2[0] ** 2 + v2[1] ** 2) ** 0.5)
+                cos_elbow = float((v1[0] * v2[0] + v1[1] * v2[1]) / (n1 * n2)) if (n1 > 1e-5 and n2 > 1e-5) else -1.0
+                arm_straight = cos_elbow <= -0.42  # angle >= ~115 degrees
+
                 wrist_above_hip = float(w_pt[1]) < float(s_pt[1]) + torso_h * 0.65
                 reach = float(((w_pt[0] - s_pt[0]) ** 2 + (w_pt[1] - s_pt[1]) ** 2) ** 0.5)
-                if wrist_above_hip and (reach > torso_h * 0.45 or float(w_pt[1]) < float(s_pt[1])):
+                if arm_straight and wrist_above_hip and (reach > torso_h * 0.45 or float(w_pt[1]) < float(s_pt[1])):
                     rank = float(w_pt[1]) - reach * 0.5
                     if best_choice is None or rank < best_choice[0]:
                         best_choice = (rank, kp, sc, s_pt, e_pt, w_pt)
