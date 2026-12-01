@@ -177,8 +177,16 @@
     </div>
 
     <div>
-      <div class="section-title">Dataset & Training (Last 2.5s → JSON)</div>
+      <div class="section-title">Dataset & Training (scikit-learn)</div>
       <div class="card">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+          <span class="device-meta">Countdown before 4s capture:</span>
+          <select id="clipDelay" style="background:#0e1015;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:3px 6px;font-size:12px;">
+            <option value="0">Instant (last 15s)</option>
+            <option value="10" selected>10s delay → 4s</option>
+            <option value="15">15s delay → 4s</option>
+          </select>
+        </div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px;">
           <button onclick="saveClip('point_blinds')">Save: Point Blinds</button>
           <button onclick="saveClip('not_pointing')">Save: Not Pointing</button>
@@ -383,17 +391,40 @@
     }
 
     async function saveClip(label) {
-      const res = await fetch('/api/clips/save', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ label }),
-      });
-      if (!res.ok) {
-        document.getElementById('clipStatus').textContent = 'No pose frames buffered yet — step into view first.';
+      const delaySec = parseInt(document.getElementById('clipDelay').value || '0', 10);
+      const statusEl = document.getElementById('clipStatus');
+
+      const doSave = async () => {
+        const res = await fetch('/api/clips/save', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ label }),
+        });
+        if (!res.ok) {
+          statusEl.textContent = 'No pose frames buffered yet — step into view first.';
+          return;
+        }
+        const data = await res.json();
+        statusEl.textContent = `Saved ${data.saved} (${data.frames} frames) • Total: ${data.total_clips}`;
+      };
+
+      if (delaySec <= 0) {
+        await doSave();
         return;
       }
-      const data = await res.json();
-      document.getElementById('clipStatus').textContent = `Saved ${data.saved} (${data.frames} frames) • Total: ${data.total_clips}`;
+
+      let rem = delaySec;
+      statusEl.textContent = `Get in position for "${label}" in ${rem}s...`;
+      const timer = setInterval(async () => {
+        rem -= 1;
+        if (rem > 0) {
+          statusEl.textContent = `Get in position for "${label}" in ${rem}s...`;
+        } else {
+          clearInterval(timer);
+          statusEl.textContent = `Recording "${label}" for 4s NOW...`;
+          setTimeout(doSave, 4000);
+        }
+      }, 1000);
     }
 
     setInterval(async () => {

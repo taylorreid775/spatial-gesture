@@ -147,8 +147,8 @@ class SpatialVisionEngine:
         self.dropout_grace_sec: float = 0.30
         self.ema_alpha: float = 0.50
 
-        # Rolling 2.5s buffer of 2D + 3D landmarks for scikit-learn dataset export
-        self.landmark_buffer: deque[dict[str, Any]] = deque(maxlen=60)
+        # Rolling 15s buffer of 2D + 3D landmarks for scikit-learn dataset export
+        self.landmark_buffer: deque[dict[str, Any]] = deque(maxlen=300)
 
         self._hover_entity: Optional[str] = None
         self._hover_started_at: float = 0.0
