@@ -100,32 +100,50 @@ def test_living_room_negatives(engine: SpatialVisionEngine) -> None:
 
 @pytest.mark.skipif(not (FIXTURES / "pristine_empty_room.jpg").exists(), reason="Pristine 12:55 PM room fixture not present")
 def test_sam_pristine_window_segmentation(engine: SpatialVisionEngine) -> None:
-    """Verify zero-shot SlimSAM snaps top-strip blind motion to full skewed window on an OVERLAY-FREE frame."""
+    """Verify zero-shot SlimSAM snaps Main Blinds (diagonal left frame), End Blind, and Lamps on OVERLAY-FREE frame."""
     img = cv2.imread(str(FIXTURES / "pristine_empty_room.jpg"))
     h, w = img.shape[:2]
     z_engine = SpatialVisionEngine()
     z_engine.update_room_depth(img)
+    seg = get_segmenter()
 
+    # 1) Main Blinds (3 bays on left/back wall)
     motion_mask = np.zeros((h, w), dtype=np.uint8)
-    for x0, y0, x1, y1 in (
-        (0.05, 0.35, 0.33, 0.42),
-        (0.36, 0.26, 0.55, 0.33),
-        (0.57, 0.19, 0.72, 0.25),
+    for poly in (
+        [[0.048, 0.355], [0.33, 0.275], [0.34, 0.345], [0.062, 0.425]],
+        [[0.36, 0.265], [0.55, 0.205], [0.555, 0.275], [0.368, 0.335]],
+        [[0.57, 0.195], [0.718, 0.150], [0.712, 0.215], [0.572, 0.260]],
     ):
-        pts = np.array(
-            [[x0 * w, y0 * h], [x1 * w, (y0 - (x1 - x0) * 0.28) * h], [x1 * w, (y1 - (x1 - x0) * 0.28) * h], [x0 * w, y1 * h]],
-            dtype=np.int32,
-        )
-        cv2.fillConvexPoly(motion_mask, pts, 255)
+        cv2.fillConvexPoly(motion_mask, (np.array(poly) * np.array([w, h])).astype(np.int32), 255)
 
-    quad = get_segmenter().segment_window_polygon(img, motion_mask, room_z_map=z_engine.room_z_map)
+    quad = seg.segment_window_polygon(img, motion_mask, room_z_map=z_engine.room_z_map)
     assert quad is not None and len(quad) == 4
-    # Must expand vertically well below the top motion strip onto the lower window glass:
+    # Diagonal left window frame check: BL.x (~0.16) must slope well inward of TL.x (~0.04) — NOT vertical on curtain!
+    assert quad[3][0] - quad[0][0] >= 0.08, f"Left edge failed to follow diagonal window frame (grabbed curtain): {quad}"
+    assert not _point_in_polygon(0.07, 0.65, quad), f"Left curtain falsely included in Main Blinds quad: {quad}"
     assert _point_in_polygon(0.25, 0.52, quad), f"Lower-left window glass missed by SAM quad: {quad}"
     assert _point_in_polygon(0.45, 0.42, quad), f"Center window glass missed by SAM quad: {quad}"
-    # Must NOT swallow the foreground armchair / rug below the window:
     assert not _point_in_polygon(0.55, 0.62, quad), f"SAM quad bled onto foreground armchair: {quad}"
-    assert not _point_in_polygon(0.72, 0.52, quad), f"SAM quad bled onto right armchair: {quad}"
+
+    # 2) End Blind (right perpendicular wall window)
+    end_motion = np.zeros((h, w), dtype=np.uint8)
+    cv2.fillConvexPoly(
+        end_motion,
+        (np.array([[0.810, 0.135], [0.885, 0.165], [0.875, 0.215], [0.800, 0.185]]) * np.array([w, h])).astype(np.int32),
+        255,
+    )
+    end_quad = seg.segment_window_polygon(img, end_motion, room_z_map=z_engine.room_z_map)
+    assert end_quad is not None and len(end_quad) == 4
+    assert _point_in_polygon(0.83, 0.28, end_quad), f"End Blind window missed: {end_quad}"
+    assert not _point_in_polygon(0.76, 0.25, end_quad), f"End Blind bled onto corner table lamp: {end_quad}"
+
+    # 3) Corner Table Lamp & Ceiling Fan Light (from brightness core seed)
+    lamp_seed = np.zeros((h, w), dtype=np.uint8)
+    cv2.circle(lamp_seed, (int(0.773 * w), int(0.255 * h)), 8, 255, -1)
+    lamp_quad = seg.segment_light_polygon(img, lamp_seed)
+    assert lamp_quad is not None and len(lamp_quad) == 4
+    assert _point_in_polygon(0.773, 0.255, lamp_quad), f"Corner lamp shade missed: {lamp_quad}"
+    assert not _point_in_polygon(0.84, 0.28, lamp_quad), f"Corner lamp bled onto End Blind window: {lamp_quad}"
 
 
 def test_pose2d_clip_trainer_and_api(tmp_path: Path) -> None:

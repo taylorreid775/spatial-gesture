@@ -1,11 +1,13 @@
-"""SlimSAM (Apache 2.0) zero-shot fixture & window polygon auto-segmentation.
+"""SlimSAM (Apache 2.0) zero-shot fixture, window, and lamp polygon auto-segmentation.
 
 Converts sparse motion/brightness anchor masks (e.g., top ~12% roller blind jog
-or lamp core diff) into perspective-accurate 4-corner wall polygons [TL, TR, BR, BL].
+or lamp/light-bowl brightness core) into perspective-accurate 4-corner wall polygons
+[TL, TR, BR, BL] using global C(M, 4) convex-hull edge intersection + IoU selection.
 """
 
 from __future__ import annotations
 
+import itertools
 import urllib.request
 from pathlib import Path
 from typing import Optional
@@ -39,7 +41,7 @@ def ensure_slimsam_models() -> tuple[Path, Path]:
 
 
 class SlimSAMSegmenter:
-    """Lazy-loaded ONNX SlimSAM-77 segmenter + projective 4-line quad fitter."""
+    """Lazy-loaded ONNX SlimSAM-77 segmenter + global C(M,4) projective quad fitter."""
 
     def __init__(self) -> None:
         self._enc: Optional[ort.InferenceSession] = None
@@ -80,15 +82,14 @@ class SlimSAMSegmenter:
         _, dec = self._load()
         emb, pos, nh, nw = self.encode_image(frame)
 
-        # Sample columns across the horizontal span of moving blind panels
         x_lo = int(np.percentile(xs_m, 2))
         x_hi = int(np.percentile(xs_m, 98))
-        if x_hi - x_lo < 20:
+        m_span = x_hi - x_lo
+        if m_span < 16:
             return None
 
         dh, dw = room_z_map.shape[:2] if room_z_map is not None else (0, 0)
-        m_span = x_hi - x_lo
-        sample_xs = np.linspace(x_lo + int(m_span * 0.08), x_hi - int(m_span * 0.06), 7).astype(int)
+        sample_xs = np.linspace(x_lo + int(m_span * 0.08), x_hi - int(m_span * 0.08), 6).astype(int)
         anchors: list[list[float]] = []
         strip_zs: list[float] = []
 
@@ -100,7 +101,7 @@ class SlimSAMSegmenter:
             bot_y = float(col.max()) / h
             mid_y = (top_y + bot_y) * 0.5
             nx = float(sx) / w
-            strip_h = max(0.04, min(0.14, bot_y - top_y))
+            strip_h = max(0.04, min(0.12, bot_y - top_y))
             anchors.append([nx, mid_y])
 
             base_z = None
@@ -108,10 +109,9 @@ class SlimSAMSegmenter:
                 base_z = float(room_z_map[min(dh - 1, int(mid_y * dh)), min(dw - 1, int(nx * dw))])
                 strip_zs.append(base_z)
 
-            # Probe window panes directly beneath the blind strip without hitting foreground chairs
-            for mult in (0.9, 1.85):
+            for mult in (1.1, 2.2):
                 py = bot_y + strip_h * mult
-                if py >= 0.90:
+                if py >= 0.88:
                     continue
                 if room_z_map is not None and base_z is not None:
                     p_z = float(room_z_map[min(dh - 1, int(py * dh)), min(dw - 1, int(nx * dw))])
@@ -140,33 +140,36 @@ class SlimSAMSegmenter:
         union_256 = np.zeros((uh, uw), dtype=np.uint8)
         z_256 = cv2.resize(room_z_map, (uw, uh)) if room_z_map is not None else None
 
+        def _depth_ok(m: np.ndarray) -> bool:
+            if z_256 is None or wall_z is None:
+                return True
+            return float(np.percentile(z_256[m], 20)) >= wall_z * 0.58
+
+        # Prefer fine glass-pane level (m_idx=2) so side drapes/valances are excluded;
+        # fall back to window-unit level (m_idx=1) only if no crisp pane masks matched.
+        m2_hits: list[np.ndarray] = []
         for i in range(len(anchors)):
-            best_m = None
-            best_iou = -1.0
-            for m_idx in range(3):
-                m = masks[0, i, m_idx, :uh, :uw] > 0.0
-                area = float(m.mean())
-                if not (0.004 <= area <= 0.22):
-                    continue
-                # Reject masks that bleed onto foreground furniture (smaller Z than wall)
-                if z_256 is not None and wall_z is not None:
-                    if float(np.percentile(z_256[m], 20)) < wall_z * 0.58:
-                        continue
-                score = float(ious[0, i, m_idx])
-                if score > best_iou:
-                    best_iou = score
-                    best_m = m
-            if best_m is not None:
-                union_256 |= best_m.astype(np.uint8) * 255
+            m2 = masks[0, i, 2, :uh, :uw] > 0.0
+            if 0.002 <= float(m2.mean()) <= 0.08 and float(ious[0, i, 2]) >= 0.78 and _depth_ok(m2):
+                m2_hits.append(m2)
+
+        if m2_hits:
+            for m in m2_hits:
+                union_256 |= m.astype(np.uint8) * 255
+        else:
+            for i in range(len(anchors)):
+                m1 = masks[0, i, 1, :uh, :uw] > 0.0
+                if 0.002 <= float(m1.mean()) <= 0.08 and float(ious[0, i, 1]) >= 0.72 and _depth_ok(m1):
+                    union_256 |= m1.astype(np.uint8) * 255
 
         sam_full = cv2.resize(union_256, (w, h), interpolation=cv2.INTER_NEAREST)
-        combined = sam_full | (motion_mask > 0).astype(np.uint8) * 255
-        combined = cv2.morphologyEx(combined, cv2.MORPH_CLOSE, np.ones((25, 25), np.uint8))
+        combined = sam_full | ((motion_mask > 0).astype(np.uint8) * 255)
+        combined = cv2.morphologyEx(combined, cv2.MORPH_CLOSE, np.ones((21, 21), np.uint8))
 
         cnts, _ = cv2.findContours(combined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         clean_mask = np.zeros_like(combined)
         for c in cnts:
-            if cv2.contourArea(c) >= 0.006 * h * w:
+            if cv2.contourArea(c) >= 0.003 * h * w:
                 cv2.drawContours(clean_mask, [c], -1, 255, -1)
 
         return fit_projective_quad(clean_mask)
@@ -176,19 +179,18 @@ class SlimSAMSegmenter:
         frame: np.ndarray,
         bright_mask: np.ndarray,
     ) -> Optional[list[list[float]]]:
-        """Segment a light fixture / shade around its brightness-diff core."""
+        """Segment a lamp shade, sconce, or ceiling-fan light globe around its brightness-diff core."""
         h, w = frame.shape[:2]
         ys, xs = np.where(bright_mask > 0)
-        if len(xs) < 12:
+        if len(xs) < 6:
             return None
 
         _, dec = self._load()
         emb, pos, nh, nw = self.encode_image(frame)
         cx, cy = float(np.mean(xs)) / w, float(np.mean(ys)) / h
-        anchors = [[cx, cy]]
 
-        pts_px = np.array([[[x * nw, y * nh]] for x, y in anchors], dtype=np.float32)[None, ...]
-        lbls = np.ones((1, len(anchors), 1), dtype=np.int64)
+        pts_px = np.array([[[cx * nw, cy * nh]]], dtype=np.float32)[None, ...]
+        lbls = np.ones((1, 1, 1), dtype=np.int64)
         ious, masks = dec.run(
             None,
             {
@@ -200,110 +202,124 @@ class SlimSAMSegmenter:
         )
         uh = max(1, int(round(256 * nh / 1024)))
         uw = max(1, int(round(256 * nw / 1024)))
-        best_m = None
-        best_iou = -1.0
-        for m_idx in range(3):
-            m = masks[0, 0, m_idx, :uh, :uw] > 0.0
-            area = float(m.mean())
-            if 0.001 <= area <= 0.12 and float(ious[0, 0, m_idx]) > best_iou:
-                best_iou = float(ious[0, 0, m_idx])
-                best_m = m
+
+        chosen: Optional[np.ndarray] = None
+        m2 = masks[0, 0, 2, :uh, :uw] > 0.0
+        if 0.0004 <= float(m2.mean()) <= 0.04 and float(ious[0, 0, 2]) >= 0.70:
+            chosen = m2
+        else:
+            m1 = masks[0, 0, 1, :uh, :uw] > 0.0
+            if 0.0004 <= float(m1.mean()) <= 0.05:
+                chosen = m1
 
         combined = (bright_mask > 0).astype(np.uint8) * 255
-        if best_m is not None:
-            combined |= cv2.resize(best_m.astype(np.uint8) * 255, (w, h), interpolation=cv2.INTER_NEAREST)
-        combined = cv2.morphologyEx(combined, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+        if chosen is not None:
+            combined |= cv2.resize(chosen.astype(np.uint8) * 255, (w, h), interpolation=cv2.INTER_NEAREST)
+        combined = cv2.morphologyEx(combined, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
         return fit_projective_quad(combined)
 
 
+def _intersect_lines(p1: np.ndarray, d1: np.ndarray, p2: np.ndarray, d2: np.ndarray) -> Optional[np.ndarray]:
+    det = float(d1[0] * (-d2[1]) - d1[1] * (-d2[0]))
+    if abs(det) < 1e-5:
+        return None
+    dx, dy = float(p2[0] - p1[0]), float(p2[1] - p1[1])
+    t = (dx * float(-d2[1]) - dy * float(-d2[0])) / det
+    return np.array([p1[0] + t * d1[0], p1[1] + t * d1[1]], dtype=np.float32)
+
+
 def fit_projective_quad(mask: np.ndarray) -> Optional[list[list[float]]]:
-    """Fit a perspective 4-corner quadrilateral [TL, TR, BR, BL] using Huber line envelopes.
+    """Fit a global 4-corner perspective quadrilateral [TL, TR, BR, BL] over simplified hull edges.
 
-    Straight 3D window/fixture edges project to straight 2D lines under perspective,
-    bridging cleanly across furniture occlusions (e.g. armchair backs or mullions).
+    Evaluates C(M, 4) <= 495 candidate 4-edge intersections around the simplified convex hull
+    (rejecting spiky <42 deg diamond corners) and selects the quad maximizing IoU + mask recall.
     """
-    h, w = mask.shape[:2]
-    ys, xs = np.where(mask > 0)
-    if len(xs) < 40:
+    mh, mw = 135, 240
+    m_small = cv2.resize(mask, (mw, mh), interpolation=cv2.INTER_AREA) > 127
+    mask_area = int(m_small.sum())
+    if mask_area < 8:
         return None
 
-    x_min = int(np.percentile(xs, 1))
-    x_max = int(np.percentile(xs, 99))
-    span_w = x_max - x_min
-    if span_w < 16:
+    cnts, _ = cv2.findContours(m_small.astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cnts:
         return None
+    hull = cv2.convexHull(np.vstack(cnts)).reshape(-1, 2).astype(np.float32)
+    hull_area = max(1.0, float(cv2.contourArea(hull)))
+    peri = cv2.arcLength(hull, True)
 
-    cx1 = x_min + int(span_w * 0.06)
-    cx2 = x_max - int(span_w * 0.06)
-    step = max(1, (cx2 - cx1) // 80)
-    top_pts: list[list[float]] = []
-    bot_pts: list[list[float]] = []
-    for x in range(cx1, max(cx1 + 1, cx2), step):
-        col_y = np.where(mask[:, x] > 0)[0]
-        if len(col_y) >= 5:
-            top_pts.append([x / w, float(col_y.min()) / h])
-            bot_pts.append([x / w, float(col_y.max()) / h])
+    eps = 0.004
+    simp = hull
+    while len(simp) > 14:
+        eps *= 1.35
+        simp = cv2.approxPolyDP(hull, eps * peri, True).reshape(-1, 2).astype(np.float32)
 
-    if len(top_pts) < 4 or len(bot_pts) < 4:
-        x, y, bw, bh = cv2.boundingRect(np.column_stack((xs, ys)))
-        lx, ty = round(x / w, 4), round(y / h, 4)
-        rx, by = round((x + bw) / w, 4), round((y + bh) / h, 4)
-        return [[lx, ty], [rx, ty], [rx, by], [lx, by]]
+    min_rect = cv2.boxPoints(cv2.minAreaRect(hull)).astype(np.float32)
+    candidates: list[np.ndarray] = [min_rect]
 
-    # Left edge spans rows between left-top y and left-bottom y; right edge spans right-top y to right-bottom y
-    ly1 = int(top_pts[0][1] * h) + 4
-    ly2 = int(bot_pts[0][1] * h) - 4
-    left_pts: list[list[float]] = []
-    for y in range(ly1, max(ly1 + 1, ly2), max(1, (ly2 - ly1) // 40 or 1)):
-        rx = np.where(mask[y, : x_min + int(span_w * 0.45)] > 0)[0]
-        if len(rx) > 0:
-            left_pts.append([float(rx.min()) / w, float(y) / h])
+    if len(simp) >= 4:
+        edges: list[tuple[np.ndarray, np.ndarray, float]] = []
+        for i in range(len(simp)):
+            p1 = simp[i]
+            p2 = simp[(i + 1) % len(simp)]
+            d = p2 - p1
+            length = float(np.linalg.norm(d))
+            if length > 1.5:
+                edges.append((p1, d / length, length))
+        if len(edges) > 12:
+            top_idx = sorted(range(len(edges)), key=lambda k: edges[k][2], reverse=True)[:12]
+            edges = [edges[k] for k in sorted(top_idx)]
 
-    ry1 = int(top_pts[-1][1] * h) + 4
-    ry2 = int(bot_pts[-1][1] * h) - 4
-    r_off = max(0, x_max - int(span_w * 0.45))
-    right_pts: list[list[float]] = []
-    for y in range(ry1, max(ry1 + 1, ry2), max(1, (ry2 - ry1) // 40 or 1)):
-        rx = np.where(mask[y, r_off:] > 0)[0]
-        if len(rx) > 0:
-            right_pts.append([float(r_off + rx.max()) / w, float(y) / h])
+        shortlist: list[tuple[float, np.ndarray]] = []
+        for ia, ib, ic, id_ in itertools.combinations(range(len(edges)), 4):
+            dirs = (edges[ia][1], edges[ib][1], edges[ic][1], edges[id_][1])
+            if any(abs(float(np.dot(dirs[k], dirs[(k + 1) % 4]))) > 0.74 for k in range(4)):
+                continue
+            q0 = _intersect_lines(edges[ia][0], edges[ia][1], edges[ib][0], edges[ib][1])
+            q1 = _intersect_lines(edges[ib][0], edges[ib][1], edges[ic][0], edges[ic][1])
+            q2 = _intersect_lines(edges[ic][0], edges[ic][1], edges[id_][0], edges[id_][1])
+            q3 = _intersect_lines(edges[id_][0], edges[id_][1], edges[ia][0], edges[ia][1])
+            if q0 is None or q1 is None or q2 is None or q3 is None:
+                continue
+            q = np.stack((q0, q1, q2, q3), axis=0)
+            if (
+                np.any(q[:, 0] < -mw * 0.12)
+                or np.any(q[:, 0] > mw * 1.12)
+                or np.any(q[:, 1] < -mh * 0.12)
+                or np.any(q[:, 1] > mh * 1.12)
+            ):
+                continue
+            if not cv2.isContourConvex(q.reshape(-1, 1, 2)):
+                continue
+            qa = float(cv2.contourArea(q))
+            if hull_area * 0.85 <= qa <= hull_area * 1.45:
+                shortlist.append((abs(qa - hull_area), q))
+        shortlist.sort(key=lambda x: x[0])
+        candidates.extend(q for _, q in shortlist[:25])
 
-    if len(left_pts) < 3 or len(right_pts) < 3:
-        x, y, bw, bh = cv2.boundingRect(np.column_stack((xs, ys)))
-        lx, ty = round(x / w, 4), round(y / h, 4)
-        rx, by = round((x + bw) / w, 4), round((y + bh) / h, 4)
-        return [[lx, ty], [rx, ty], [rx, by], [lx, by]]
+    canvas = np.zeros((mh, mw), dtype=np.uint8)
+    best_quad = min_rect
+    best_obj = -1e9
+    for q in candidates:
+        qc = np.clip(q, [0, 0], [mw - 1, mh - 1])
+        canvas.fill(0)
+        cv2.fillConvexPoly(canvas, np.round(qc).astype(np.int32), 1)
+        b = canvas.astype(bool)
+        inter = int(np.logical_and(b, m_small).sum())
+        uni = int(np.logical_or(b, m_small).sum())
+        recall = inter / mask_area
+        iou = inter / max(uni, 1)
+        obj = iou + 0.20 * recall
+        if obj > best_obj:
+            best_obj = obj
+            best_quad = qc
 
-    def _fit_line(pts: list[list[float]]) -> tuple[float, float, float, float]:
-        arr = np.array(pts, dtype=np.float32)
-        vx, vy, x0, y0 = cv2.fitLine(arr, cv2.DIST_HUBER, 0, 0.01, 0.01).flatten()
-        return float(vx), float(vy), float(x0), float(y0)
-
-    def _intersect(
-        l1: tuple[float, float, float, float],
-        l2: tuple[float, float, float, float],
-    ) -> list[float]:
-        vx1, vy1, x1, y1 = l1
-        vx2, vy2, x2, y2 = l2
-        det = vx1 * (-vy2) - vy1 * (-vx2)
-        if abs(det) < 1e-6:
-            return [round(x1, 4), round(y1, 4)]
-        t = ((x2 - x1) * (-vy2) - (y2 - y1) * (-vx2)) / det
-        px = float(np.clip(x1 + t * vx1, 0.0, 1.0))
-        py = float(np.clip(y1 + t * vy1, 0.0, 1.0))
-        return [round(px, 4), round(py, 4)]
-
-    l_top = _fit_line(top_pts)
-    l_bot = _fit_line(bot_pts)
-    l_left = _fit_line(left_pts)
-    l_right = _fit_line(right_pts)
-
-    return [
-        _intersect(l_top, l_left),
-        _intersect(l_top, l_right),
-        _intersect(l_bot, l_right),
-        _intersect(l_bot, l_left),
-    ]
+    c = best_quad.mean(axis=0)
+    angles = np.arctan2(best_quad[:, 1] - c[1], best_quad[:, 0] - c[0])
+    quad = best_quad[np.argsort(angles)]
+    top2 = np.argsort(quad[:, 1])[:2]
+    tl_idx = int(top2[np.argmin(quad[top2, 0])])
+    quad = np.roll(quad, -tl_idx, axis=0)
+    return [[round(float(x / mw), 4), round(float(y / mh), 4)] for x, y in quad]
 
 
 _SHARED_SEGMENTER: Optional[SlimSAMSegmenter] = None
