@@ -197,3 +197,48 @@ def test_pose2d_clip_trainer_and_api(tmp_path: Path) -> None:
     r_presets = client.get("/api/camera/presets")
     assert r_presets.status_code == 200
     assert len(r_presets.json()["presets"]) >= 2
+
+
+@pytest.mark.skipif(not (FIXTURES / "pristine_empty_room.jpg").exists(), reason="Pristine room fixture not present")
+def test_hanging_fan_vs_wall_blinds_disambiguation() -> None:
+    """Verify 2.5D depth separates mid-room hanging Fan Light from overlapping Main Blinds behind it."""
+    img = cv2.imread(str(FIXTURES / "pristine_empty_room.jpg"))
+    eng = SpatialVisionEngine()
+    eng.update_room_depth(img)
+
+    fan_zone = DeviceZone(
+        entity_id="light.ceiling_fan",
+        name="Fan Light",
+        points=[[0.49, 0.19], [0.55, 0.19], [0.55, 0.27], [0.49, 0.27]],
+        source="auto-sam-light",
+    )
+    assert eng._is_hanging_foreground(fan_zone) is True
+    assert eng._is_hanging_foreground(MAIN_BLINDS_ZONE) is False
+
+    # Forward ray from rug (ank=(0.55, 0.75)) passing across (0.52, 0.24) must pass BEHIND fan (Z=0.24) to hit wall!
+    wall_uv = eng._raycast_3d_wall((0.55, 0.52), (0.53, 0.44), (0.55, 0.62), (0.55, 0.75), img.shape[1] / img.shape[0])
+    assert wall_uv is not None
+
+
+@pytest.mark.skipif(not (ROOT / "data" / "room_benchmark" / "room4_us_living_room.jpg").exists(), reason="Multi-room benchmark not downloaded")
+def test_multi_room_benchmark_generalization() -> None:
+    """Verify SlimSAM + Depth V2 generalizes zero-shot across external rooms without room-specific tuning."""
+    seg = get_segmenter()
+    eng = SpatialVisionEngine()
+
+    # Room 4: Oklahoma living room with perpendicular windows + Tiffany lamp
+    r4 = cv2.imread(str(ROOT / "data" / "room_benchmark" / "room4_us_living_room.jpg"))
+    h, w = r4.shape[:2]
+    eng.update_room_depth(r4)
+    mm = np.zeros((h, w), dtype=np.uint8)
+    cv2.fillConvexPoly(mm, (np.array([[0.525, 0.245], [0.645, 0.245], [0.645, 0.295], [0.525, 0.295]]) * [w, h]).astype(np.int32), 255)
+    win_q = seg.segment_window_polygon(r4, mm, room_z_map=eng.room_z_map)
+    assert win_q is not None and _point_in_polygon(0.58, 0.40, win_q)
+
+    # Room 3: Hotel room with large spherical floor lamp (~18% height)
+    r3 = cv2.imread(str(ROOT / "data" / "room_benchmark" / "room3_hotel_bedroom.jpg"))
+    h3, w3 = r3.shape[:2]
+    lm = np.zeros((h3, w3), dtype=np.uint8)
+    cv2.circle(lm, (int(0.225 * w3), int(0.125 * h3)), 8, 255, -1)
+    globe_q = seg.segment_light_polygon(r3, lm)
+    assert globe_q is not None and _point_in_polygon(0.225, 0.125, globe_q)

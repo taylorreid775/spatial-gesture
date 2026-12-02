@@ -140,26 +140,42 @@ class SlimSAMSegmenter:
         union_256 = np.zeros((uh, uw), dtype=np.uint8)
         z_256 = cv2.resize(room_z_map, (uw, uh)) if room_z_map is not None else None
 
-        def _depth_ok(m: np.ndarray) -> bool:
-            if z_256 is None or wall_z is None:
-                return True
-            return float(np.percentile(z_256[m], 20)) >= wall_z * 0.58
+        def _mask_geometry_ok(m: np.ndarray) -> bool:
+            area = float(m.mean())
+            if not (0.0015 <= area <= 0.65):
+                return False
+            ys_k, xs_k = np.where(m)
+            if len(xs_k) == 0:
+                return False
+            # Scale-free physical invariants (works for tiny windows AND giant floor-to-ceiling glass walls!):
+            # 1) Window pane cannot extend far above the top blind headrail
+            m_top_norm = float(ys_m.min()) / h
+            if float(ys_k.min()) / uh < m_top_norm - 0.07:
+                return False
+            # 2) Window pane horizontal extent stays bounded near the blind's horizontal span
+            m_xlo_norm = float(x_lo) / w
+            m_xhi_norm = float(x_hi) / w
+            pad_x = max(0.035, (m_xhi_norm - m_xlo_norm) * 0.15)
+            if float(xs_k.min()) / uw < m_xlo_norm - pad_x or float(xs_k.max()) / uw > m_xhi_norm + pad_x:
+                return False
+            if z_256 is not None and wall_z is not None:
+                if float(np.percentile(z_256[m], 20)) < wall_z * 0.58:
+                    return False
+            return True
 
-        # Prefer fine glass-pane level (m_idx=2) so side drapes/valances are excluded;
-        # fall back to window-unit level (m_idx=1) only if no crisp pane masks matched.
-        m2_hits: list[np.ndarray] = []
+        # Combine crisp glass-pane masks (m_idx=2); if union height is still shallow (e.g. small French window muntin squares),
+        # also include geometry-verified sash masks (m_idx=1) that strictly stay within the blind span!
         for i in range(len(anchors)):
             m2 = masks[0, i, 2, :uh, :uw] > 0.0
-            if 0.002 <= float(m2.mean()) <= 0.08 and float(ious[0, i, 2]) >= 0.78 and _depth_ok(m2):
-                m2_hits.append(m2)
+            if float(ious[0, i, 2]) >= 0.76 and _mask_geometry_ok(m2):
+                union_256 |= m2.astype(np.uint8) * 255
 
-        if m2_hits:
-            for m in m2_hits:
-                union_256 |= m.astype(np.uint8) * 255
-        else:
+        ys_u = np.where(union_256 > 0)[0]
+        shallow = len(ys_u) == 0 or (float(ys_u.max() - ys_u.min()) / uh) < 0.22
+        if shallow:
             for i in range(len(anchors)):
                 m1 = masks[0, i, 1, :uh, :uw] > 0.0
-                if 0.002 <= float(m1.mean()) <= 0.08 and float(ious[0, i, 1]) >= 0.72 and _depth_ok(m1):
+                if float(ious[0, i, 1]) >= 0.74 and _mask_geometry_ok(m1):
                     union_256 |= m1.astype(np.uint8) * 255
 
         sam_full = cv2.resize(union_256, (w, h), interpolation=cv2.INTER_NEAREST)
@@ -205,11 +221,11 @@ class SlimSAMSegmenter:
 
         chosen: Optional[np.ndarray] = None
         m2 = masks[0, 0, 2, :uh, :uw] > 0.0
-        if 0.0004 <= float(m2.mean()) <= 0.04 and float(ious[0, 0, 2]) >= 0.70:
+        if 0.0003 <= float(m2.mean()) <= 0.16 and float(ious[0, 0, 2]) >= 0.70:
             chosen = m2
         else:
             m1 = masks[0, 0, 1, :uh, :uw] > 0.0
-            if 0.0004 <= float(m1.mean()) <= 0.05:
+            if 0.0003 <= float(m1.mean()) <= 0.18:
                 chosen = m1
 
         combined = (bright_mask > 0).astype(np.uint8) * 255

@@ -248,9 +248,32 @@ class SpatialVisionEngine:
             if not (0.0 <= u < 1.0 and 0.0 <= v < 1.0):
                 break
             z_wall = float(self.room_z_map[int(v * 517), int(u * 517)])
+            # Pass behind foreground hanging occluders (e.g. mid-room ceiling fan closer than user's wrist)
+            if z_wall < p_wr[2] * 0.80:
+                continue
             if pt[2] >= z_wall:
                 return (u, v)
         return None
+
+    def _is_hanging_foreground(self, zone: DeviceZone) -> bool:
+        """Detect mid-room hanging fixtures (ceiling fans, pendants) suspended in front of background walls."""
+        if self.room_z_map is None or not zone.points:
+            return False
+        pts = np.array(zone.points, dtype=np.float32)
+        cx, cy = float(np.mean(pts[:, 0])), float(np.mean(pts[:, 1]))
+        cu, cv = int(np.clip(cx, 0.0, 0.999) * 517), int(np.clip(cy, 0.0, 0.999) * 517)
+        z_in = float(self.room_z_map[cv, cu])
+
+        x1, y1 = float(np.min(pts[:, 0])), float(np.min(pts[:, 1]))
+        x2, y2 = float(np.max(pts[:, 0])), float(np.max(pts[:, 1]))
+        pad = 0.04
+        ring_zs: list[float] = []
+        for rx, ry in ((x1 - pad, cy), (x2 + pad, cy), (cx, min(0.95, y2 + pad))):
+            if 0.0 <= rx < 1.0 and 0.0 <= ry < 1.0:
+                ring_zs.append(float(self.room_z_map[int(ry * 517), int(rx * 517)]))
+        if not ring_zs:
+            return False
+        return z_in < float(np.median(ring_zs)) * 0.72
 
     def process_frame(
         self,
@@ -450,17 +473,36 @@ class SpatialVisionEngine:
             norm = (dx * dx + dy * dy) ** 0.5
             ux, uy = (dx / norm, dy / norm) if norm > 1e-5 else (0.0, -1.0)
 
-            # Check 3D wall impact point FIRST (solves 3D depth foreshortening!), then fallback to 2D raycast
-            if s_wall is not None:
-                for z in self.zones:
+            pointing_steeply_up = (uy < -0.55) and (s_tip[1] < active_shoulder_y - 0.04)
+            hanging_zones = [z for z in self.zones if self._is_hanging_foreground(z)]
+            wall_zones = [z for z in self.zones if not self._is_hanging_foreground(z)]
+
+            # 1) Steep upward point from floor targets mid-room hanging ceiling fixtures first (e.g. Fan Light)
+            if pointing_steeply_up and hanging_zones:
+                for z in hanging_zones:
+                    if _point_in_polygon(s_tip[0], s_tip[1], z.points):
+                        hit_entity = z.entity_id
+                        hit_point = s_tip
+                        break
+                    pt = ray_intersects_polygon(s_tip[0], s_tip[1], ux, uy, z)
+                    if pt is not None:
+                        hit_entity = z.entity_id
+                        hit_point = pt
+                        break
+
+            # 2) 3D wall impact point against wall-mounted zones (passes cleanly behind hanging ceiling fans!)
+            if hit_entity is None and s_wall is not None:
+                for z in (wall_zones + (hanging_zones if uy < -0.35 else [])):
                     if _point_in_polygon(s_wall[0], s_wall[1], z.points):
                         hit_entity = z.entity_id
                         hit_point = s_wall
                         break
 
+            # 3) Fallback 2D raycast
             if hit_entity is None:
                 best_dist = 999.0
-                for z in self.zones:
+                cand_zones = (hanging_zones + wall_zones) if pointing_steeply_up else wall_zones
+                for z in cand_zones:
                     pt = ray_intersects_polygon(s_tip[0], s_tip[1], ux, uy, z)
                     if pt is not None:
                         d = ((pt[0] - s_tip[0]) ** 2 + (pt[1] - s_tip[1]) ** 2) ** 0.5
