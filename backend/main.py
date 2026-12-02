@@ -18,7 +18,8 @@ from pydantic import BaseModel
 
 from .camera import CameraStream
 from .ha_client import HomeAssistantClient
-from .vision import DeviceZone, SpatialVisionEngine, auto_calibrate_cover, auto_calibrate_light
+from .trainer import train_gesture_classifier
+from .vision import CLF_PATH, DeviceZone, SpatialVisionEngine, auto_calibrate_cover, auto_calibrate_light
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
@@ -225,6 +226,7 @@ async def calibrate_device(entity_id: str, name: str = "") -> dict[str, Any]:
             ha_client.call_service,
             entity_id,
             name or entity_id,
+            room_z_map=vision.room_z_map,
         )
     else:
         zone = await auto_calibrate_light(
@@ -279,5 +281,109 @@ async def save_landmark_clip(payload: ClipPayload) -> dict[str, Any]:
 @app.get("/api/clips/count")
 async def get_clip_count() -> dict[str, int]:
     if not CLIPS_DIR.exists():
-        return {"total_clips": 0}
-    return {"total_clips": len(list(CLIPS_DIR.glob("*.json")))}
+        return {"total_clips": 0, "verified_clips": 0}
+    files = list(CLIPS_DIR.glob("*.json"))
+    verified = sum(1 for p in files if not p.name.startswith("auto_"))
+    return {"total_clips": len(files), "verified_clips": verified}
+
+
+def _resolve_clip_path(filename: str) -> Path:
+    if Path(filename).name != filename or not filename.endswith(".json"):
+        raise HTTPException(status_code=400, detail="Invalid clip filename.")
+    target = CLIPS_DIR / filename
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="Clip not found.")
+    return target
+
+
+@app.get("/api/clips")
+async def list_clips() -> dict[str, Any]:
+    if not CLIPS_DIR.exists():
+        return {"clips": [], "total_clips": 0, "verified_clips": 0}
+    items: list[dict[str, Any]] = []
+    for p in sorted(CLIPS_DIR.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+        try:
+            raw = json.loads(p.read_text())
+        except Exception:
+            continue
+        items.append(
+            {
+                "filename": p.name,
+                "label": raw.get("label", p.stem),
+                "verified": not p.name.startswith("auto_"),
+                "frame_count": int(raw.get("frame_count") or len(raw.get("frames", []))),
+                "entity_id": raw.get("entity_id"),
+                "mtime": round(p.stat().st_mtime, 2),
+            }
+        )
+    verified = sum(1 for c in items if c["verified"])
+    return {"clips": items, "total_clips": len(items), "verified_clips": verified}
+
+
+@app.get("/api/clips/{filename}")
+async def get_clip_detail(filename: str) -> dict[str, Any]:
+    target = _resolve_clip_path(filename)
+    data = json.loads(target.read_text())
+    data["filename"] = target.name
+    data["verified"] = not target.name.startswith("auto_")
+    return data
+
+
+@app.post("/api/clips/{filename}/label")
+async def relabel_clip(filename: str, payload: ClipPayload) -> dict[str, Any]:
+    target = _resolve_clip_path(filename)
+    safe_label = "".join(c if c.isalnum() or c in "-_" else "_" for c in payload.label.strip())
+    if not safe_label:
+        raise HTTPException(status_code=400, detail="Label cannot be empty.")
+
+    data = json.loads(target.read_text())
+    data["label"] = safe_label
+    data["verified"] = True
+
+    tail = target.stem.split("_")[-1]
+    suffix_ts = tail if tail.isdigit() else str(int(time.time() * 1000))
+    new_name = f"verified_{safe_label}_{suffix_ts}.json"
+    new_path = CLIPS_DIR / new_name
+    counter = 1
+    while new_path.exists() and new_path != target:
+        new_name = f"verified_{safe_label}_{suffix_ts}_{counter}.json"
+        new_path = CLIPS_DIR / new_name
+        counter += 1
+
+    new_path.write_text(json.dumps(data, indent=2))
+    if new_path != target and target.exists():
+        target.unlink()
+
+    return {"filename": new_name, "label": safe_label, "verified": True}
+
+
+@app.delete("/api/clips/{filename}")
+async def delete_clip(filename: str) -> dict[str, Any]:
+    target = _resolve_clip_path(filename)
+    target.unlink()
+    return {"deleted": filename}
+
+
+@app.post("/api/model/train")
+async def train_model_endpoint(include_auto: bool = False) -> dict[str, Any]:
+    res = train_gesture_classifier(CLIPS_DIR, CLF_PATH, include_auto=include_auto)
+    if res.get("ok"):
+        vision.reload_gesture_model()
+    return res
+
+
+@app.get("/api/camera/presets")
+async def list_camera_presets() -> dict[str, list[dict[str, str]]]:
+    presets: list[dict[str, str]] = [
+        {"label": "Webcam (0)", "source": "0"},
+        {"label": "Webcam / Continuity (1)", "source": "1"},
+    ]
+    fix_dir = BASE_DIR / "data" / "fixtures"
+    if fix_dir.exists():
+        for p in sorted(fix_dir.glob("*.jpg")):
+            presets.append({"label": f"Fixture: {p.name}", "source": str(p)})
+    dl_dir = Path.home() / "Downloads"
+    if dl_dir.exists():
+        for p in sorted(dl_dir.glob("Screen Recording 2026-12-01*.mov")):
+            presets.append({"label": f"Replay: {p.name}", "source": str(p)})
+    return {"presets": presets}

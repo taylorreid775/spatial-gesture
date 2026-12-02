@@ -1,0 +1,181 @@
+"""Automated regression suite for 3D pointing, false-positive rejection, and gesture features."""
+
+import json
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.camera import CameraStream
+from backend.features import augment_pose_sequence, extract_clip_poses, extract_sequence_features
+from backend.main import app
+from backend.segmenter import get_segmenter
+from backend.trainer import train_gesture_classifier
+from backend.vision import DeviceZone, SpatialVisionEngine, _point_in_polygon, ray_intersects_polygon
+
+ROOT = Path(__file__).resolve().parent.parent
+FIXTURES = ROOT / "data" / "fixtures"
+
+# Canonical skewed 4-point Main Blinds polygon from living room setup
+MAIN_BLINDS_ZONE = DeviceZone(
+    entity_id="cover.somfy_blinds_living_room_blinds",
+    name="Main Blinds",
+    points=[
+        [0.043, 0.354],
+        [0.916, 0.145],
+        [0.854, 0.432],
+        [0.141, 0.706],
+    ],
+    source="fixture",
+)
+
+
+@pytest.fixture(scope="module")
+def engine() -> SpatialVisionEngine:
+    eng = SpatialVisionEngine()
+    eng.zones = [MAIN_BLINDS_ZONE]
+    empty_path = FIXTURES / "empty_room.jpg"
+    if empty_path.exists():
+        eng.update_room_depth(cv2.imread(str(empty_path)))
+    return eng
+
+
+def test_ray_polygon_geometry() -> None:
+    zone = DeviceZone.from_rect("light.test", "Test", 0.3, 0.2, 0.6, 0.5)
+    hit = ray_intersects_polygon(0.1, 0.35, 1.0, 0.0, zone)
+    assert hit is not None
+    assert abs(hit[0] - 0.3) < 1e-4
+
+    miss = ray_intersects_polygon(0.1, 0.35, -1.0, 0.0, zone)
+    assert miss is None
+
+
+def test_3d_feature_invariance() -> None:
+    dummy = [
+        {"11": [-0.2, 0.0, 0.0], "12": [0.2, 0.0, 0.0], "13": [-0.3, 0.2, 0.0], "14": [0.3, 0.2, 0.0], "15": [-0.3, 0.4 - 0.02 * i, 0.2], "16": [0.3, 0.4, 0.0]}
+        for i in range(10)
+    ]
+    augs = augment_pose_sequence(dummy)
+    assert len(augs) == 5
+    # Yaw rotations (0, 45, 90, 180 deg) must produce identical body-normalized vectors!
+    v0 = extract_sequence_features(augs[0])
+    v180 = extract_sequence_features(augs[3])
+    np.testing.assert_allclose(v0, v180, atol=1e-4)
+
+
+@pytest.mark.skipif(not (FIXTURES / "point_back.jpg").exists(), reason="Local room fixtures not present")
+def test_living_room_positives(engine: SpatialVisionEngine) -> None:
+    for fname in ("point_back.jpg", "point_side.jpg", "point_low_corner.jpg"):
+        engine._last_seen_at = 0.0
+        engine._hover_entity = None
+        engine._locked_entity = None
+        engine._require_arm_reset = False
+        img = cv2.imread(str(FIXTURES / fname))
+        engine.process_frame(img)
+        assert engine.status["hovered_entity"] == "cover.somfy_blinds_living_room_blinds", f"Failed to hit blinds on {fname}: {engine.status}"
+
+
+@pytest.mark.skipif(not (FIXTURES / "phantom_rug_neg.jpg").exists(), reason="Local room fixtures not present")
+def test_living_room_negatives(engine: SpatialVisionEngine) -> None:
+    for fname in ("empty_room.jpg", "phantom_rug_neg.jpg", "open_palms_neg.jpg"):
+        engine._last_seen_at = 0.0
+        engine._hover_entity = None
+        engine._locked_entity = None
+        engine._require_arm_reset = False
+        img = cv2.imread(str(FIXTURES / fname))
+        out = engine.process_frame(img.copy())
+        assert engine.status["hovered_entity"] is None, f"False positive hover on {fname}: {engine.status}"
+        assert engine.status["hand_detected"] is False, f"False positive active hand on {fname}: {engine.status}"
+        if fname == "empty_room.jpg":
+            assert np.array_equal(out, img), "Phantom skeleton drawn on empty room!"
+        elif fname == "phantom_rug_neg.jpg":
+            h, w = img.shape[:2]
+            # Verify armchair + floral rug ROI (where phantom arm previously appeared) is 100% clean
+            ry1, ry2 = int(0.43 * h), int(0.70 * h)
+            rx1, rx2 = int(0.75 * w), int(0.95 * w)
+            assert np.array_equal(out[ry1:ry2, rx1:rx2], img[ry1:ry2, rx1:rx2]), "Phantom skeleton lines drawn on armchair/rug!"
+
+
+@pytest.mark.skipif(not (FIXTURES / "pristine_empty_room.jpg").exists(), reason="Pristine 12:55 PM room fixture not present")
+def test_sam_pristine_window_segmentation(engine: SpatialVisionEngine) -> None:
+    """Verify zero-shot SlimSAM snaps top-strip blind motion to full skewed window on an OVERLAY-FREE frame."""
+    img = cv2.imread(str(FIXTURES / "pristine_empty_room.jpg"))
+    h, w = img.shape[:2]
+    z_engine = SpatialVisionEngine()
+    z_engine.update_room_depth(img)
+
+    motion_mask = np.zeros((h, w), dtype=np.uint8)
+    for x0, y0, x1, y1 in (
+        (0.05, 0.35, 0.33, 0.42),
+        (0.36, 0.26, 0.55, 0.33),
+        (0.57, 0.19, 0.72, 0.25),
+    ):
+        pts = np.array(
+            [[x0 * w, y0 * h], [x1 * w, (y0 - (x1 - x0) * 0.28) * h], [x1 * w, (y1 - (x1 - x0) * 0.28) * h], [x0 * w, y1 * h]],
+            dtype=np.int32,
+        )
+        cv2.fillConvexPoly(motion_mask, pts, 255)
+
+    quad = get_segmenter().segment_window_polygon(img, motion_mask, room_z_map=z_engine.room_z_map)
+    assert quad is not None and len(quad) == 4
+    # Must expand vertically well below the top motion strip onto the lower window glass:
+    assert _point_in_polygon(0.25, 0.52, quad), f"Lower-left window glass missed by SAM quad: {quad}"
+    assert _point_in_polygon(0.45, 0.42, quad), f"Center window glass missed by SAM quad: {quad}"
+    # Must NOT swallow the foreground armchair / rug below the window:
+    assert not _point_in_polygon(0.55, 0.62, quad), f"SAM quad bled onto foreground armchair: {quad}"
+    assert not _point_in_polygon(0.72, 0.52, quad), f"SAM quad bled onto right armchair: {quad}"
+
+
+def test_pose2d_clip_trainer_and_api(tmp_path: Path) -> None:
+    """Verify skeleton-only trainer works on RTMPose pose_2d clips and API endpoints respond cleanly."""
+    clips_dir = tmp_path / "clips"
+    clips_dir.mkdir()
+    for i, (label, dy) in enumerate((("swipe_up", -0.025), ("swipe_up", -0.020), ("swipe_down", 0.025), ("swipe_down", 0.020))):
+        frames = [
+            {
+                "t": 1000.0 + t * 0.05,
+                "pose_2d": {
+                    "11": [0.45, 0.50, 0.9],
+                    "12": [0.55, 0.50, 0.9],
+                    "13": [0.42, 0.58, 0.9],
+                    "14": [0.58, 0.52 + dy * t * 0.5, 0.9],
+                    "15": [0.42, 0.66, 0.9],
+                    "16": [0.60, 0.50 + dy * t, 0.9],
+                },
+                "pose_3d": None,
+            }
+            for t in range(10)
+        ]
+        (clips_dir / f"verified_{label}_{i}.json").write_text(json.dumps({"label": label, "frames": frames}))
+
+    out_model = tmp_path / "gesture_clf.joblib"
+    res = train_gesture_classifier(clips_dir, out_model)
+    assert res["ok"] is True
+    assert res["clips_used"] == 4
+    assert out_model.exists()
+    assert res["cv_accuracy"] == 1.0
+
+    # Verify static image replay in CameraStream
+    sample_img = tmp_path / "room.jpg"
+    cv2.imwrite(str(sample_img), np.zeros((120, 160, 3), dtype=np.uint8))
+    cam = CameraStream(str(sample_img))
+    cam.start()
+    try:
+        for _ in range(20):
+            if cam.get_frame() is not None:
+                break
+            cv2.waitKey(10)
+        assert cam.get_frame() is not None
+    finally:
+        cam.stop()
+
+    # Verify Clip Inspector & Presets endpoints
+    client = TestClient(app)
+    r_clips = client.get("/api/clips")
+    assert r_clips.status_code == 200
+    assert "clips" in r_clips.json()
+    r_presets = client.get("/api/camera/presets")
+    assert r_presets.status_code == 200
+    assert len(r_presets.json()["presets"]) >= 2

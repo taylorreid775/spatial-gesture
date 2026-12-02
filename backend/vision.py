@@ -17,6 +17,9 @@ from mediapipe.tasks.python import BaseOptions
 from mediapipe.tasks.python import vision as mp_vision
 from rtmlib import Body
 
+from backend.features import extract_clip_poses, extract_sequence_features
+from backend.segmenter import get_segmenter
+
 MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "hand_landmarker.task"
 MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
 DEPTH_MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "depth_anything_v2_small_quant.onnx"
@@ -176,8 +179,18 @@ class SpatialVisionEngine:
             "wake_progress": 0.0,
             "is_fist": False,
             "depth_ready": False,
+            "ml_gesture": None,
+            "ml_confidence": None,
             "last_triggered": None,
         }
+
+    def reload_gesture_model(self) -> bool:
+        """Hot-reload trained temporal skeleton gesture classifier from disk."""
+        if CLF_PATH.exists():
+            self._gesture_clf = joblib.load(CLF_PATH)
+            return True
+        self._gesture_clf = None
+        return False
 
     def update_room_depth(self, frame: np.ndarray) -> None:
         """Compute static 3D room depth map once from a background camera frame."""
@@ -571,12 +584,26 @@ class SpatialVisionEngine:
                         on_action(entity, "toggle", None)
 
             self._was_fist = is_fist
+            ml_gesture = None
+            ml_conf = None
+            if self._gesture_clf is not None and len(self.landmark_buffer) >= 6:
+                recent = [f for f in self.landmark_buffer if f["t"] >= time.time() - 1.2]
+                poses = extract_clip_poses({"frames": recent[-24:]})
+                if len(poses) >= 4:
+                    feat = extract_sequence_features(poses).reshape(1, -1)
+                    probs = self._gesture_clf.predict_proba(feat)[0]
+                    best_i = int(np.argmax(probs))
+                    ml_gesture = str(self._gesture_clf.classes_[best_i])
+                    ml_conf = round(float(probs[best_i]), 2)
+
             self.status.update({
                 "hand_detected": True,
                 "hovered_entity": self._locked_entity or hit_entity,
                 "locked_entity": self._locked_entity,
                 "wake_progress": 1.0 if self._locked_entity else round(wake_progress, 2),
                 "is_fist": is_fist,
+                "ml_gesture": ml_gesture,
+                "ml_confidence": ml_conf,
             })
         else:
             self._hover_entity = None
@@ -588,6 +615,8 @@ class SpatialVisionEngine:
                 "locked_entity": None,
                 "wake_progress": 0.0,
                 "is_fist": False,
+                "ml_gesture": None,
+                "ml_confidence": None,
             })
 
         return frame
@@ -601,18 +630,21 @@ async def auto_calibrate_light(
 ) -> Optional[DeviceZone]:
     on_frames: list[np.ndarray] = []
     off_frames: list[np.ndarray] = []
+    last_raw: Optional[np.ndarray] = None
 
     for _ in range(2):
         await call_service(entity_id, "turn_off")
         await asyncio.sleep(0.45)
         f_off = get_frame()
         if f_off is not None:
+            last_raw = f_off
             off_frames.append(cv2.cvtColor(f_off, cv2.COLOR_BGR2GRAY).astype(np.float32))
 
         await call_service(entity_id, "turn_on")
         await asyncio.sleep(0.45)
         f_on = get_frame()
         if f_on is not None:
+            last_raw = f_on
             on_frames.append(cv2.cvtColor(f_on, cv2.COLOR_BGR2GRAY).astype(np.float32))
 
     if not on_frames or not off_frames:
@@ -628,6 +660,14 @@ async def auto_calibrate_light(
 
     thresh = (diff >= max_val * 0.75).astype(np.uint8) * 255
     thresh = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+
+    if last_raw is not None:
+        try:
+            sam_quad = get_segmenter().segment_light_polygon(last_raw, thresh)
+            if sam_quad is not None:
+                return DeviceZone(entity_id=entity_id, name=name, points=sam_quad, source="auto-sam-light")
+        except Exception:
+            pass
 
     contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
@@ -658,6 +698,7 @@ async def auto_calibrate_cover(
     call_service: Callable[[str, str], Any],
     entity_id: str,
     name: str,
+    room_z_map: Optional[np.ndarray] = None,
 ) -> Optional[DeviceZone]:
     info = await get_state_info(entity_id)
     start_state = info.get("state", "open")
@@ -695,6 +736,13 @@ async def auto_calibrate_cover(
 
     thresh = (motion_accum >= max_val * 0.35).astype(np.uint8) * 255
     thresh = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, np.ones((25, 25), np.uint8))
+
+    try:
+        sam_quad = get_segmenter().segment_window_polygon(baseline, thresh, room_z_map=room_z_map)
+        if sam_quad is not None:
+            return DeviceZone(entity_id=entity_id, name=name, points=sam_quad, source="auto-sam-window")
+    except Exception:
+        pass
 
     contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     h, w = motion_accum.shape[:2]

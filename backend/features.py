@@ -20,24 +20,41 @@ def rotate_3d_yaw(pts: np.ndarray, angle_rad: float) -> np.ndarray:
 
 def normalize_body_frame(pose_3d: dict[str, list[float]]) -> np.ndarray:
     """
-    Convert raw 3D world landmarks into a body-centered, scale- and yaw-invariant vector.
+    Convert raw 3D (or 2D with z=0) landmarks into a body-centered, scale- and yaw-invariant vector.
     Origin = shoulder midpoint; X-axis = Left->Right shoulder; scale = shoulder width.
     Returns a 12-float vector for L/R elbow & wrist (4 joints x 3 coords).
     """
-    l_sh = np.array(pose_3d["11"], dtype=np.float32)
-    r_sh = np.array(pose_3d["12"], dtype=np.float32)
+    l_sh = np.array(pose_3d["11"][:3] if len(pose_3d["11"]) >= 3 else [*pose_3d["11"][:2], 0.0], dtype=np.float32)
+    r_sh = np.array(pose_3d["12"][:3] if len(pose_3d["12"]) >= 3 else [*pose_3d["12"][:2], 0.0], dtype=np.float32)
     mid = (l_sh + r_sh) * 0.5
     sh_vec = r_sh - l_sh
-    sh_width = float(np.linalg.norm(sh_vec)) + 1e-5
+    sh_width = max(float(np.linalg.norm(sh_vec)), 0.035)
 
     # Yaw alignment in XZ plane so shoulder-to-shoulder always lies on +X
     yaw = math.atan2(float(sh_vec[2]), float(sh_vec[0]))
     out: list[float] = []
     for j in ("13", "14", "15", "16"):
-        p = (np.array(pose_3d[j], dtype=np.float32) - mid) / sh_width
+        raw_j = pose_3d[j]
+        pt3 = np.array(raw_j[:3] if len(raw_j) >= 3 else [*raw_j[:2], 0.0], dtype=np.float32)
+        p = (pt3 - mid) / sh_width
         p_rot = rotate_3d_yaw(p.reshape(1, 3), -yaw).reshape(3)
         out.extend(p_rot.tolist())
     return np.array(out, dtype=np.float32)
+
+
+def extract_clip_poses(clip_data: dict[str, Any]) -> list[dict[str, list[float]]]:
+    """Extract canonical 3-coord pose dicts from a saved clip JSON (supports pose_3d or RTMPose pose_2d)."""
+    out: list[dict[str, list[float]]] = []
+    for f in clip_data.get("frames", []):
+        p3 = f.get("pose_3d")
+        if p3 and all(k in p3 for k in ARM_JOINTS):
+            out.append({k: [float(p3[k][0]), float(p3[k][1]), float(p3[k][2])] for k in ARM_JOINTS})
+            continue
+        p2 = f.get("pose_2d")
+        if p2 and all(k in p2 for k in ARM_JOINTS):
+            # Convert [x, y, confidence_score] -> [x, y, 0.0] (pixel-free normalized skeleton!)
+            out.append({k: [float(p2[k][0]), float(p2[k][1]), 0.0] for k in ARM_JOINTS})
+    return out
 
 
 def extract_sequence_features(frames_3d: list[dict[str, list[float]]], target_steps: int = 12) -> np.ndarray:

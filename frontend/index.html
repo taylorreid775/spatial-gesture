@@ -22,7 +22,7 @@
       background: var(--bg);
       color: var(--text);
       display: grid;
-      grid-template-columns: 1fr 360px;
+      grid-template-columns: 1fr 390px;
       height: 100vh;
       overflow: hidden;
     }
@@ -37,44 +37,48 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      gap: 10px;
+      flex-wrap: wrap;
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 12px;
-      padding: 10px 16px;
+      padding: 10px 14px;
     }
-    .brand { font-weight: 700; font-size: 16px; display: flex; align-items: center; gap: 10px; }
+    .brand { font-weight: 700; font-size: 15px; display: flex; align-items: center; gap: 8px; }
     .pill {
-      font-size: 12px;
-      padding: 4px 10px;
+      font-size: 11px;
+      padding: 3px 9px;
       border-radius: 999px;
       background: #1f2937;
       color: var(--muted);
     }
     .pill.live { background: rgba(62, 207, 142, 0.15); color: var(--green); }
-    .cam-controls { display: flex; gap: 8px; align-items: center; }
-    input[type="text"] {
+    .pill.amber { background: rgba(245, 185, 66, 0.16); color: var(--amber); }
+    .cam-controls { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    input[type="text"], select {
       background: #0e1015;
       border: 1px solid var(--border);
       color: var(--text);
-      padding: 6px 10px;
+      padding: 6px 9px;
       border-radius: 8px;
-      font-size: 13px;
-      width: 240px;
+      font-size: 12px;
     }
+    input[type="text"] { width: 200px; }
     button {
       background: #232836;
       border: 1px solid var(--border);
       color: var(--text);
-      padding: 6px 12px;
+      padding: 6px 10px;
       border-radius: 8px;
-      font-size: 13px;
+      font-size: 12px;
       font-weight: 500;
       cursor: pointer;
     }
     button:hover { border-color: var(--accent); }
     button.primary { background: var(--accent); color: #081018; border-color: var(--accent); font-weight: 600; }
+    button.success { background: rgba(62, 207, 142, 0.18); color: var(--green); border-color: rgba(62, 207, 142, 0.45); font-weight: 600; }
     button.danger { color: var(--red); }
+    button.xs { padding: 4px 7px; font-size: 11px; border-radius: 6px; }
     .viewport {
       position: relative;
       flex: 1;
@@ -112,28 +116,28 @@
       border-left: 1px solid var(--border);
       display: flex;
       flex-direction: column;
-      padding: 16px;
-      gap: 16px;
+      padding: 14px;
+      gap: 14px;
       overflow-y: auto;
     }
-    .section-title { font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin-bottom: 8px; }
+    .section-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin-bottom: 6px; }
     .card {
       background: #10131a;
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 12px;
+      padding: 11px;
     }
     .device-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      padding: 8px 0;
+      padding: 7px 0;
       border-bottom: 1px solid var(--border);
     }
     .device-row:last-child { border-bottom: none; }
-    .device-name { font-size: 14px; font-weight: 600; }
-    .device-meta { font-size: 12px; color: var(--muted); }
+    .device-name { font-size: 13px; font-weight: 600; }
+    .device-meta { font-size: 11px; color: var(--muted); }
     .zone-item {
       display: flex;
       align-items: center;
@@ -142,10 +146,42 @@
       background: #161a24;
       border: 1px solid var(--border);
       border-radius: 8px;
+      margin-bottom: 6px;
+    }
+    .status-line { font-size: 12.5px; color: var(--muted); line-height: 1.5; }
+    .status-line strong { color: var(--text); }
+    .clip-list {
+      max-height: 155px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin-top: 8px;
+      padding-right: 2px;
+    }
+    .clip-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 5px 8px;
+      border-radius: 6px;
+      background: #161a24;
+      border: 1px solid transparent;
+      cursor: pointer;
+      font-size: 11.5px;
+    }
+    .clip-row:hover { border-color: var(--border); }
+    .clip-row.active { border-color: var(--accent); background: rgba(61, 173, 255, 0.1); }
+    #clipCanvas {
+      width: 100%;
+      height: 140px;
+      background: #090b10;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      display: block;
       margin-bottom: 8px;
     }
-    .status-line { font-size: 13px; color: var(--muted); line-height: 1.5; }
-    .status-line strong { color: var(--text); }
   </style>
 </head>
 <body>
@@ -156,8 +192,11 @@
         <span id="modePill" class="pill">Loading...</span>
       </div>
       <div class="cam-controls">
-        <input id="camSource" type="text" placeholder="0 (webcam) or http://phone-ip:8080/video" value="0" />
-        <button onclick="setCameraSource()">Switch Camera</button>
+        <select id="camPreset" onchange="applyPreset()" style="max-width:190px;">
+          <option value="">Replay / Camera Presets...</option>
+        </select>
+        <input id="camSource" type="text" placeholder="0, URL, or .mov/.jpg path" value="0" />
+        <button onclick="setCameraSource()">Switch</button>
         <button onclick="refreshDepth()">Refresh 3D Depth</button>
         <button id="drawBtn" onclick="toggleDrawMode()">+ Draw Zone</button>
       </div>
@@ -178,33 +217,56 @@
     </div>
 
     <div>
-      <div class="section-title">Dataset & Training (scikit-learn)</div>
+      <div class="section-title">Clip Inspector, Relabeler & Trainer</div>
       <div class="card">
-        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
-          <span class="device-meta">Countdown before 4s capture:</span>
-          <select id="clipDelay" style="background:#0e1015;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:3px 6px;font-size:12px;">
-            <option value="0">Instant (last 15s)</option>
-            <option value="10" selected>10s delay → 4s</option>
-            <option value="15">15s delay → 4s</option>
-          </select>
+        <canvas id="clipCanvas" width="340" height="140"></canvas>
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;gap:6px;">
+          <span class="device-meta" id="activeClipTitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Select a clip below to inspect skeleton</span>
+          <span id="activeClipBadge" class="pill">—</span>
         </div>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px;">
-          <button onclick="saveClip('point_blinds')">Save: Point Blinds</button>
-          <button onclick="saveClip('not_pointing')">Save: Not Pointing</button>
-          <button onclick="saveClip('swipe_up')">Save: Swipe Up</button>
-          <button onclick="saveClip('swipe_down')">Save: Swipe Down</button>
+
+        <div style="display:grid;grid-template-columns:repeat(4, 1fr) auto;gap:4px;margin-bottom:8px;">
+          <button class="xs" onclick="relabelSelected('point_blinds')" title="Relabel as Pointing">Point</button>
+          <button class="xs" onclick="relabelSelected('swipe_up')" title="Relabel as Swipe Up (Open)">Up</button>
+          <button class="xs" onclick="relabelSelected('swipe_down')" title="Relabel as Swipe Down (Close)">Down</button>
+          <button class="xs" onclick="relabelSelected('not_pointing')" title="Relabel as Negative / Idle">Neg</button>
+          <button class="xs danger" onclick="deleteSelectedClip()" title="Delete noisy clip">Del</button>
         </div>
-        <div class="device-meta" id="clipStatus">0 clips saved in data/clips/</div>
+
+        <div style="display:flex;gap:6px;align-items:center;margin-bottom:6px;">
+          <button class="success" style="flex:1;" onclick="trainGestureModel()">Train Gesture Model</button>
+          <button class="xs" onclick="loadClips()">Refresh</button>
+        </div>
+        <div class="device-meta" id="trainStatus" style="margin-bottom:6px;">Skeleton-only features (overlay & room invariant)</div>
+
+        <div class="clip-list" id="clipList"></div>
+
+        <div style="border-top:1px solid var(--border);margin-top:10px;padding-top:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+            <span class="device-meta">Live capture:</span>
+            <select id="clipDelay">
+              <option value="0">Instant (buffer)</option>
+              <option value="10" selected>10s delay → 4s</option>
+            </select>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:5px;">
+            <button class="xs" onclick="saveClip('point_blinds')">+ Rec Point</button>
+            <button class="xs" onclick="saveClip('not_pointing')">+ Rec Negative</button>
+            <button class="xs" onclick="saveClip('swipe_up')">+ Rec Swipe Up</button>
+            <button class="xs" onclick="saveClip('swipe_down')">+ Rec Swipe Down</button>
+          </div>
+          <div class="device-meta" id="clipStatus" style="margin-top:5px;">0 clips saved</div>
+        </div>
       </div>
     </div>
 
     <div>
-      <div class="section-title">Room Devices (Auto-Calibrate)</div>
+      <div class="section-title">Room Devices (SAM Auto-Calibrate)</div>
       <div class="card" id="deviceList">Loading devices...</div>
     </div>
 
     <div>
-      <div class="section-title">Active Zones (Drag / Resize on Video)</div>
+      <div class="section-title">Active Zones (Drag 4 Corners on Video)</div>
       <div id="zoneList"></div>
     </div>
   </aside>
@@ -212,25 +274,211 @@
   <script>
     let zones = [];
     let devices = [];
+    let clips = [];
+    let selectedClip = null;
+    let selectedClipData = null;
+    let clipAnimFrame = 0;
     let hoveredEntity = null;
     let drawMode = false;
     let dragState = null;
 
     const overlay = document.getElementById('overlay');
+    const clipCanvas = document.getElementById('clipCanvas');
+    const clipCtx = clipCanvas.getContext('2d');
 
     async function fetchInitial() {
-      const [zRes, dRes, cRes] = await Promise.all([fetch('/api/zones'), fetch('/api/ha/devices'), fetch('/api/clips/count')]);
+      const [zRes, dRes, pRes] = await Promise.all([
+        fetch('/api/zones'),
+        fetch('/api/ha/devices'),
+        fetch('/api/camera/presets'),
+      ]);
       zones = await zRes.json();
       const dData = await dRes.json();
-      const cData = await cRes.json();
-      document.getElementById('clipStatus').textContent = `${cData.total_clips} clips saved in data/clips/`;
+      const pData = await pRes.json();
+
+      const presetSel = document.getElementById('camPreset');
+      presetSel.innerHTML = '<option value="">Replay / Camera Presets...</option>' +
+        pData.presets.map(p => `<option value="${p.source.replace(/"/g, '&quot;')}">${p.label}</option>`).join('');
+
       devices = dData.devices;
       const pill = document.getElementById('modePill');
       pill.textContent = dData.demo_mode ? 'Demo Mode (No HA Token)' : 'Home Assistant Live';
       pill.className = dData.demo_mode ? 'pill' : 'pill live';
       renderDevices();
       renderZones();
+      await loadClips();
     }
+
+    async function loadClips() {
+      const res = await fetch('/api/clips');
+      const data = await res.json();
+      clips = data.clips || [];
+      document.getElementById('clipStatus').textContent =
+        `${data.total_clips} clips (${data.verified_clips} verified)`;
+      renderClipList();
+      if (!selectedClip && clips.length > 0) {
+        await selectClip(clips[0].filename);
+      }
+    }
+
+    function renderClipList() {
+      const el = document.getElementById('clipList');
+      if (clips.length === 0) {
+        el.innerHTML = '<div class="device-meta">No clips in data/clips/ yet.</div>';
+        return;
+      }
+      el.innerHTML = clips.map(c => {
+        const isSel = selectedClip === c.filename;
+        const badgeCls = c.verified ? 'pill live' : 'pill amber';
+        const badgeTxt = c.verified ? c.label : `AUTO: ${c.label.replace(/^auto_/, '')}`;
+        return `
+          <div class="clip-row ${isSel ? 'active' : ''}" onclick="selectClip('${c.filename}')">
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:165px;">${c.filename}</span>
+            <span class="${badgeCls}">${badgeTxt} (${c.frame_count}f)</span>
+          </div>
+        `;
+      }).join('');
+    }
+
+    async function selectClip(filename) {
+      selectedClip = filename;
+      renderClipList();
+      const res = await fetch(`/api/clips/${encodeURIComponent(filename)}`);
+      if (!res.ok) return;
+      selectedClipData = await res.json();
+      clipAnimFrame = 0;
+      document.getElementById('activeClipTitle').textContent = filename;
+      const badge = document.getElementById('activeClipBadge');
+      badge.textContent = selectedClipData.label;
+      badge.className = selectedClipData.verified ? 'pill live' : 'pill amber';
+    }
+
+    async function relabelSelected(newLabel) {
+      if (!selectedClip) return;
+      const curIdx = clips.findIndex(c => c.filename === selectedClip);
+      const res = await fetch(`/api/clips/${encodeURIComponent(selectedClip)}/label`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ label: newLabel }),
+      });
+      if (!res.ok) return;
+      const updated = await res.json();
+      await loadClips();
+      // Auto-advance to next unverified auto_* clip for rapid curation!
+      const nextAuto = clips.slice(curIdx).find(c => !c.verified && c.filename !== updated.filename) ||
+                       clips.find(c => !c.verified);
+      await selectClip(nextAuto ? nextAuto.filename : updated.filename);
+    }
+
+    async function deleteSelectedClip() {
+      if (!selectedClip) return;
+      const curIdx = clips.findIndex(c => c.filename === selectedClip);
+      await fetch(`/api/clips/${encodeURIComponent(selectedClip)}`, { method: 'DELETE' });
+      selectedClip = null;
+      selectedClipData = null;
+      await loadClips();
+      if (clips.length > 0) {
+        await selectClip(clips[Math.min(curIdx, clips.length - 1)].filename);
+      }
+    }
+
+    async function trainGestureModel() {
+      const st = document.getElementById('trainStatus');
+      st.textContent = 'Training RandomForest on verified skeleton clips...';
+      const res = await fetch('/api/model/train', { method: 'POST' });
+      const data = await res.json();
+      if (!data.ok) {
+        st.innerHTML = `<span style="color:var(--amber)">${data.error}</span>`;
+        return;
+      }
+      const cvStr = data.cv_accuracy !== null ? `CV: ${Math.round(data.cv_accuracy * 100)}%` : 'Trained';
+      st.innerHTML = `<span style="color:var(--green)">✓ ${cvStr} (${data.clips_used} clips → ${data.augmented_samples} aug samples • ${data.classes.join(', ')})</span>`;
+    }
+
+    function drawClipPreview() {
+      const w = clipCanvas.width;
+      const h = clipCanvas.height;
+      clipCtx.fillStyle = '#090b10';
+      clipCtx.fillRect(0, 0, w, h);
+
+      if (!selectedClipData || !selectedClipData.frames || selectedClipData.frames.length === 0) {
+        clipCtx.fillStyle = '#8b94a8';
+        clipCtx.font = '12px sans-serif';
+        clipCtx.fillText('No clip selected', 16, h / 2);
+        return;
+      }
+
+      const frames = selectedClipData.frames;
+      const idx = clipAnimFrame % frames.length;
+      clipAnimFrame += 1;
+
+      // Collect bounding box across clip so skeleton is nicely centered & zoomed in preview!
+      let minX = 1, maxX = 0, minY = 1, maxY = 0;
+      for (const f of frames) {
+        const p = f.pose_2d || f.pose_3d;
+        if (!p) continue;
+        for (const k of ['11', '12', '13', '14', '15', '16']) {
+          if (p[k]) {
+            minX = Math.min(minX, p[k][0]);
+            maxX = Math.max(maxX, p[k][0]);
+            minY = Math.min(minY, p[k][1]);
+            maxY = Math.max(maxY, p[k][1]);
+          }
+        }
+      }
+      const span = Math.max(0.18, maxX - minX, maxY - minY) * 1.35;
+      const cx = (minX + maxX) * 0.5;
+      const cy = (minY + maxY) * 0.5;
+      const mapPt = (pt) => [
+        w * 0.5 + ((pt[0] - cx) / span) * Math.min(w, h) * 0.9,
+        h * 0.5 + ((pt[1] - cy) / span) * Math.min(w, h) * 0.9,
+      ];
+
+      // Draw wrist motion trails across frames 0..idx
+      for (const [wKey, color] of [['15', 'rgba(61,173,255,0.55)'], ['16', 'rgba(62,207,142,0.75)']]) {
+        clipCtx.strokeStyle = color;
+        clipCtx.lineWidth = 2;
+        clipCtx.beginPath();
+        let started = false;
+        for (let i = 0; i <= idx; i++) {
+          const p = frames[i].pose_2d || frames[i].pose_3d;
+          if (!p || !p[wKey]) continue;
+          const [px, py] = mapPt(p[wKey]);
+          if (!started) { clipCtx.moveTo(px, py); started = true; }
+          else clipCtx.lineTo(px, py);
+        }
+        clipCtx.stroke();
+      }
+
+      const cur = frames[idx].pose_2d || frames[idx].pose_3d;
+      if (cur) {
+        const edges = [['11', '12'], ['11', '13'], ['13', '15'], ['12', '14'], ['14', '16']];
+        clipCtx.strokeStyle = '#eef1f6';
+        clipCtx.lineWidth = 2.5;
+        for (const [a, b] of edges) {
+          if (!cur[a] || !cur[b]) continue;
+          const [x1, y1] = mapPt(cur[a]);
+          const [x2, y2] = mapPt(cur[b]);
+          clipCtx.beginPath();
+          clipCtx.moveTo(x1, y1);
+          clipCtx.lineTo(x2, y2);
+          clipCtx.stroke();
+        }
+        for (const k of ['11', '12', '13', '14', '15', '16']) {
+          if (!cur[k]) continue;
+          const [px, py] = mapPt(cur[k]);
+          clipCtx.fillStyle = (k === '15' || k === '16') ? '#3ecf8e' : '#3dadff';
+          clipCtx.beginPath();
+          clipCtx.arc(px, py, (k === '15' || k === '16') ? 4.5 : 3.5, 0, Math.PI * 2);
+          clipCtx.fill();
+        }
+      }
+
+      clipCtx.fillStyle = '#8b94a8';
+      clipCtx.font = '11px monospace';
+      clipCtx.fillText(`Frame ${idx + 1}/${frames.length}  (L=blue, R=green trail)`, 10, h - 8);
+    }
+    setInterval(drawClipPreview, 90);
 
     function renderDevices() {
       const el = document.getElementById('deviceList');
@@ -255,7 +503,7 @@
               <div class="device-name">${z.name}</div>
               <div class="device-meta">${z.source}</div>
             </div>
-            <button class="danger" onclick="deleteZone(${idx})">Delete</button>
+            <button class="danger xs" onclick="deleteZone(${idx})">Delete</button>
           </div>
         `).join('');
 
@@ -382,6 +630,13 @@
       renderZones();
     }
 
+    async function applyPreset() {
+      const val = document.getElementById('camPreset').value;
+      if (!val) return;
+      document.getElementById('camSource').value = val;
+      await setCameraSource();
+    }
+
     async function setCameraSource() {
       const src = document.getElementById('camSource').value;
       await fetch('/api/camera/source', {
@@ -410,7 +665,8 @@
           return;
         }
         const data = await res.json();
-        statusEl.textContent = `Saved ${data.saved} (${data.frames} frames) • Total: ${data.total_clips}`;
+        statusEl.textContent = `Saved ${data.saved} (${data.frames}f)`;
+        await loadClips();
       };
 
       if (delaySec <= 0) {
@@ -441,10 +697,11 @@
           hoveredEntity = v.hovered_entity;
           renderZones();
         }
+        const mlLine = v.ml_gesture ? `<br/>ML Classifier: <strong>${v.ml_gesture} (${Math.round((v.ml_confidence || 0) * 100)}%)</strong>` : '';
         document.getElementById('statusCard').innerHTML = `
-          Hand: <strong>${v.hand_detected ? 'Detected' : 'None'}</strong><br/>
+          Hand: <strong>${v.hand_detected ? 'Detected' : 'None'}</strong> • 3D Depth: <strong>${v.depth_ready ? 'Ready' : 'Pending'}</strong><br/>
           Target: <strong>${v.locked_entity ? 'ARMED: ' + v.locked_entity : (v.hovered_entity || '—')}</strong><br/>
-          Arming: <strong>${Math.round(v.wake_progress * 100)}%</strong> • Fist: <strong>${v.is_fist ? 'YES' : 'No'}</strong>
+          Arming: <strong>${Math.round(v.wake_progress * 100)}%</strong> • Fist: <strong>${v.is_fist ? 'YES' : 'No'}</strong>${mlLine}
         `;
       } catch {}
     }, 200);

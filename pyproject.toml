@@ -17,3 +17,12 @@ dependencies = [
     "rtmlib>=0.0.16",
     "onnxruntime>=1.32.0",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
