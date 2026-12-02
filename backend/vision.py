@@ -18,6 +18,7 @@ from mediapipe.tasks.python import vision as mp_vision
 from rtmlib import Body
 
 from backend.features import extract_clip_poses, extract_sequence_features
+from backend.gestures import detect_fist, detect_swirl, is_upward_forearm
 from backend.segmenter import get_segmenter
 
 MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "hand_landmarker.task"
@@ -143,6 +144,11 @@ class SpatialVisionEngine:
         self.wake_hold_sec: float = 0.20
         self.cooldown_sec: float = 1.50
         self.cover_cooldown_sec: float = 4.50
+        self.fan_cooldown_sec: float = 2.00
+        self.fan_lock_timeout_sec: float = 6.0
+        self.overhead_aim_deg: float = 28.0
+        self._tip_hist: deque[tuple[float, float, float, float]] = deque(maxlen=48)
+        self._fist_frames: int = 0
         self.dropout_grace_sec: float = 0.35
         self.ema_alpha: float = 0.45
 
@@ -275,6 +281,48 @@ class SpatialVisionEngine:
             return False
         return z_in < float(np.median(ring_zs)) * 0.72
 
+    def _is_overhead(self, zone: DeviceZone) -> bool:
+        """Ceiling fans are overhead by definition; other zones count if depth shows them hanging mid-room."""
+        return zone.entity_id.startswith("fan.") or self._is_hanging_foreground(zone)
+
+    def _aim_overhead(
+        self,
+        tip: tuple[float, float],
+        ux: float,
+        uy: float,
+        zones: list[DeviceZone],
+    ) -> Optional[tuple[str, tuple[float, float]]]:
+        """Pick the overhead zone best aligned with the pointing direction (within overhead_aim_deg).
+
+        Prefers fan.* entities when a fan and its companion light overlap within a few degrees.
+        """
+        best: Optional[tuple[float, DeviceZone, tuple[float, float]]] = None
+        for z in zones:
+            pts = np.array(z.points, dtype=np.float32)
+            cx, cy = float(pts[:, 0].mean()), float(pts[:, 1].mean())
+            hit = ray_intersects_polygon(tip[0], tip[1], ux, uy, z)
+            if _point_in_polygon(tip[0], tip[1], z.points) or hit is not None:
+                err = 0.0
+                pt = hit or (cx, cy)
+            else:
+                vx, vy = cx - tip[0], cy - tip[1]
+                vn = (vx * vx + vy * vy) ** 0.5
+                if vn < 1e-5:
+                    continue
+                err = float(np.degrees(np.arccos(np.clip((vx * ux + vy * uy) / vn, -1.0, 1.0))))
+                pt = (cx, cy)
+            if err > self.overhead_aim_deg:
+                continue
+            if best is None:
+                best = (err, z, pt)
+                continue
+            is_fan, best_is_fan = z.entity_id.startswith("fan."), best[1].entity_id.startswith("fan.")
+            if (is_fan and not best_is_fan and err <= best[0] + 6.0) or (
+                is_fan == best_is_fan and err < best[0]
+            ) or (not is_fan and best_is_fan and err < best[0] - 6.0):
+                best = (err, z, pt)
+        return (best[1].entity_id, best[2]) if best else None
+
     def process_frame(
         self,
         frame: np.ndarray,
@@ -306,15 +354,8 @@ class SpatialVisionEngine:
         active_shoulder_y: float = 0.5
         chosen_arm_side: int = 1
 
-        def _detect_fist(hlm: Any) -> bool:
-            wrist = hlm[0]
-            curled = sum(
-                1
-                for tip_i, mcp_i in ((8, 5), (12, 9), (16, 13), (20, 17))
-                if ((hlm[tip_i].x - wrist.x) ** 2 + (hlm[tip_i].y - wrist.y) ** 2)
-                < ((hlm[mcp_i].x - wrist.x) ** 2 + (hlm[mcp_i].y - wrist.y) ** 2) * 1.15
-            )
-            return curled >= 3
+        upward_mode = False
+        arm_straight_sel = True
 
         def _hand_pointing_prob(hlm: Any) -> float:
             if self._hand_pointing_clf is None:
@@ -355,7 +396,8 @@ class SpatialVisionEngine:
                     # Stay locked onto the SAME person (by shoulder proximity) so another person in a chair never steals tracking!
                     sh_dist = float(((s_pt[0] - self._locked_shoulder_xy[0]) ** 2 + (s_pt[1] - self._locked_shoulder_xy[1]) ** 2) ** 0.5)
                     if sh_dist < 0.18:
-                        best_choice = (sh_dist - 100.0, side_idx, kp, sc, s_pt, e_pt, w_pt, hip_pt, ank_pt)
+                        locked_up = is_upward_forearm(s_pt, e_pt, w_pt, torso_h)
+                        best_choice = (sh_dist - 100.0, side_idx, kp, sc, s_pt, e_pt, w_pt, hip_pt, ank_pt, locked_up, not locked_up)
                     continue
 
                 v1 = s_pt - e_pt
@@ -367,13 +409,17 @@ class SpatialVisionEngine:
 
                 wrist_above_hip = float(w_pt[1]) < float(s_pt[1]) + torso_h * 0.55
                 reach = float(((w_pt[0] - s_pt[0]) ** 2 + (w_pt[1] - s_pt[1]) ** 2) ** 0.5)
-                if arm_straight and wrist_above_hip and (reach > torso_h * 0.50 or float(w_pt[1]) < float(s_pt[1]) - 0.02):
+                straight_point = arm_straight and wrist_above_hip and (reach > torso_h * 0.50 or float(w_pt[1]) < float(s_pt[1]) - 0.02)
+                # Bent-elbow "finger to the ceiling" pose for overhead fans / pendants
+                nose_pt = kp[0] if sc[0] > 0.40 else None
+                upward_bent = (not straight_point) and is_upward_forearm(s_pt, e_pt, w_pt, torso_h, nose_pt)
+                if straight_point or upward_bent:
                     # Rank relative to each person's OWN shoulder & torso (not raw image Y, which favors people sitting further back!)
                     rel_y = float(w_pt[1] - s_pt[1]) / torso_h
                     rel_reach = reach / torso_h
                     rank = rel_y - rel_reach * 0.6
                     if best_choice is None or rank < best_choice[0]:
-                        best_choice = (rank, side_idx, kp, sc, s_pt, e_pt, w_pt, hip_pt, ank_pt)
+                        best_choice = (rank, side_idx, kp, sc, s_pt, e_pt, w_pt, hip_pt, ank_pt, upward_bent, straight_point)
 
         if best_choice is None:
             self._rest_frames += 1
@@ -383,7 +429,7 @@ class SpatialVisionEngine:
             self._rest_frames = 0
 
         if best_choice is not None:
-            _, chosen_arm_side, kp, sc, s_pt, e_pt, w_pt, hip_pt, ank_pt = best_choice
+            _, chosen_arm_side, kp, sc, s_pt, e_pt, w_pt, hip_pt, ank_pt, upward_mode, arm_straight_sel = best_choice
             coco_to_mp = {5: "11", 6: "12", 7: "13", 8: "14", 9: "15", 10: "16"}
             self.landmark_buffer.append({
                 "t": time.time(),
@@ -398,13 +444,15 @@ class SpatialVisionEngine:
             ray_tip = wrist_xy
 
             # 1) 3D Wall Raycast using Depth Anything V2 room map + arm foreshortening!
-            wall_hit_3d = self._raycast_3d_wall(
-                (float(s_pt[0]), float(s_pt[1])),
-                wrist_xy,
-                (float(hip_pt[0]), float(hip_pt[1])),
-                (float(ank_pt[0]), float(ank_pt[1])),
-                w / max(h, 1),
-            )
+            #    (skipped for bent-elbow upward pose: shoulder->wrist isn't the pointing direction there)
+            if arm_straight_sel:
+                wall_hit_3d = self._raycast_3d_wall(
+                    (float(s_pt[0]), float(s_pt[1])),
+                    wrist_xy,
+                    (float(hip_pt[0]), float(hip_pt[1])),
+                    (float(ank_pt[0]), float(ank_pt[1])),
+                    w / max(h, 1),
+                )
 
             # 2) Zoomed hand crop for Zenodo Point% gate & fist check
             arm_dx = ray_tip[0] - ray_origin[0]
@@ -428,12 +476,32 @@ class SpatialVisionEngine:
                     h_dy = cand_tip[1] - cand_origin[1]
                     h_len = (h_dx * h_dx + h_dy * h_dy) ** 0.5
                     cos_sim = ((arm_dx * h_dx + arm_dy * h_dy) / (arm_len * h_len)) if (arm_len > 1e-5 and h_len > 1e-5) else 1.0
+
+                    # Fist check uses wrist->middle-knuckle (palm) direction, which stays aligned with the
+                    # forearm even when the index finger curls back (index-finger alignment would reject fists).
+                    lm_wrist = ((x1 + hlm[0].x * cw) / w, (y1 + hlm[0].y * ch) / h)
+                    lm_palm = ((x1 + hlm[9].x * cw) / w, (y1 + hlm[9].y * ch) / h)
+                    p_dx, p_dy = lm_palm[0] - lm_wrist[0], lm_palm[1] - lm_wrist[1]
+                    p_len = (p_dx * p_dx + p_dy * p_dy) ** 0.5
+                    palm_cos = ((arm_dx * p_dx + arm_dy * p_dy) / (arm_len * p_len)) if (arm_len > 1e-5 and p_len > 1e-5) else 0.0
+                    wrist_err = ((lm_wrist[0] - wrist_xy[0]) ** 2 + (lm_wrist[1] - wrist_xy[1]) ** 2) ** 0.5
+                    if palm_cos > 0.20 and wrist_err < max(0.06, arm_len * 0.8):
+                        is_fist = detect_fist(hlm)
+
                     if cos_sim > 0.25:
                         ray_origin = cand_origin
                         ray_tip = cand_tip
-                        is_fist = _detect_fist(hlm)
                         pointing_prob = _hand_pointing_prob(hlm)
-                        is_pointing_pose = pointing_prob >= 0.45
+                        is_pointing_pose = pointing_prob >= 0.45 and not is_fist
+                        finger_px = (((hlm[8].x - hlm[5].x) * cw) ** 2 + ((hlm[8].y - hlm[5].y) * ch) ** 2) ** 0.5
+                        self._tip_hist.append((now, cand_tip[0] * w, cand_tip[1] * h, float(finger_px)))
+
+            # Bent-elbow upward pose only activates when actually pointing (or already locked onto a fan)
+            if upward_mode and not arm_straight_sel and self._locked_entity is None and not is_pointing_pose:
+                ray_origin = None
+                ray_tip = None
+
+        self._fist_frames = self._fist_frames + 1 if is_fist else 0
 
         if ray_origin and ray_tip:
             if self._smooth_origin is None or (now - self._last_seen_at) > self.dropout_grace_sec:
@@ -474,35 +542,32 @@ class SpatialVisionEngine:
             ux, uy = (dx / norm, dy / norm) if norm > 1e-5 else (0.0, -1.0)
 
             pointing_steeply_up = (uy < -0.55) and (s_tip[1] < active_shoulder_y - 0.04)
-            hanging_zones = [z for z in self.zones if self._is_hanging_foreground(z)]
-            wall_zones = [z for z in self.zones if not self._is_hanging_foreground(z)]
+            overhead_mode = upward_mode or pointing_steeply_up
+            overhead_zones = [z for z in self.zones if self._is_overhead(z)]
+            wall_zones = [z for z in self.zones if not self._is_overhead(z)]
 
-            # 1) Steep upward point from floor targets mid-room hanging ceiling fixtures first (e.g. Fan Light)
-            if pointing_steeply_up and hanging_zones:
-                for z in hanging_zones:
-                    if _point_in_polygon(s_tip[0], s_tip[1], z.points):
-                        hit_entity = z.entity_id
-                        hit_point = s_tip
-                        break
-                    pt = ray_intersects_polygon(s_tip[0], s_tip[1], ux, uy, z)
-                    if pt is not None:
-                        hit_entity = z.entity_id
-                        hit_point = pt
-                        break
+            # 1) Upward point (straight OR bent elbow) targets overhead fixtures (ceiling fans, pendants) first,
+            #    with a forgiving angular "magnet" since there are few of them and they're hard to aim at precisely.
+            if overhead_mode and overhead_zones:
+                aimed = self._aim_overhead(s_tip, ux, uy, overhead_zones)
+                if aimed is not None:
+                    hit_entity, hit_point = aimed
+
+            # Bent-elbow upward pose is ONLY for overhead fixtures (avoids random wall hits from relaxed arms)
+            allow_walls = arm_straight_sel or not upward_mode
 
             # 2) 3D wall impact point against wall-mounted zones (passes cleanly behind hanging ceiling fans!)
-            if hit_entity is None and s_wall is not None:
-                for z in (wall_zones + (hanging_zones if uy < -0.35 else [])):
+            if hit_entity is None and allow_walls and s_wall is not None:
+                for z in wall_zones:
                     if _point_in_polygon(s_wall[0], s_wall[1], z.points):
                         hit_entity = z.entity_id
                         hit_point = s_wall
                         break
 
             # 3) Fallback 2D raycast
-            if hit_entity is None:
+            if hit_entity is None and allow_walls:
                 best_dist = 999.0
-                cand_zones = (hanging_zones + wall_zones) if pointing_steeply_up else wall_zones
-                for z in cand_zones:
+                for z in wall_zones:
                     pt = ray_intersects_polygon(s_tip[0], s_tip[1], ux, uy, z)
                     if pt is not None:
                         d = ((pt[0] - s_tip[0]) ** 2 + (pt[1] - s_tip[1]) ** 2) ** 0.5
@@ -537,7 +602,8 @@ class SpatialVisionEngine:
             track_x, track_y = wrist_xy if wrist_xy is not None else (s_tip[0], s_tip[1])
 
             if self._locked_entity is None:
-                req_cd = self.cover_cooldown_sec if (hit_entity or "").startswith("cover.") else self.cooldown_sec
+                hit_dom = (hit_entity or "").split(".")[0]
+                req_cd = {"cover": self.cover_cooldown_sec, "fan": self.fan_cooldown_sec}.get(hit_dom, self.cooldown_sec)
                 in_cooldown = (now - self._last_trigger_at) < req_cd
                 if not is_pointing_pose or self._require_arm_reset or in_cooldown:
                     hit_entity = None
@@ -576,7 +642,32 @@ class SpatialVisionEngine:
                     cv2.LINE_AA,
                 )
 
-                if lock_elapsed < 0.15:
+                if self._locked_entity.startswith("fan."):
+                    # Fan grammar: swirl fingertip = START, close fist = STOP (no vertical swipes,
+                    # since a swirl naturally moves the wrist up and down).
+                    cv2.putText(frame, "Swirl = ON  |  Fist = OFF", (24, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (80, 230, 140), 2, cv2.LINE_AA)
+                    fan_action: Optional[str] = None
+                    if lock_elapsed > 0.20 and self._fist_frames == 2:
+                        fan_action = "turn_off"
+                    else:
+                        recent = [s for s in self._tip_hist if s[0] >= max(now - 1.6, self._lock_started_at - 0.6)]
+                        if detect_swirl(recent):
+                            fan_action = "turn_on"
+                    if fan_action is not None:
+                        entity = self._locked_entity
+                        self._locked_entity = None
+                        self._hover_entity = None
+                        self._last_trigger_at = now
+                        self._last_trigger_entity = entity
+                        self._require_arm_reset = True
+                        self._tip_hist.clear()
+                        self.status["last_triggered"] = {"entity_id": entity, "action": fan_action, "at": time.time()}
+                        if on_action:
+                            on_action(entity, fan_action, None)
+                    elif lock_elapsed > self.fan_lock_timeout_sec:
+                        self._locked_entity = None
+                        self._hover_entity = None
+                elif lock_elapsed < 0.15:
                     self._lock_start_wrist_y = track_y
                     self._lock_start_wrist_x = track_x
                     self._lock_shoulder_y = active_shoulder_y

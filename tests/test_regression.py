@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from backend.camera import CameraStream
 from backend.features import augment_pose_sequence, extract_clip_poses, extract_sequence_features
+from backend.gestures import detect_swirl, is_upward_forearm
 from backend.main import app
 from backend.segmenter import get_segmenter
 from backend.trainer import train_gesture_classifier
@@ -242,3 +243,33 @@ def test_multi_room_benchmark_generalization() -> None:
     cv2.circle(lm, (int(0.225 * w3), int(0.125 * h3)), 8, 255, -1)
     globe_q = seg.segment_light_polygon(r3, lm)
     assert globe_q is not None and _point_in_polygon(0.225, 0.125, globe_q)
+
+
+def test_fan_gestures_upward_bent_and_swirl() -> None:
+    """Verify bent-elbow upward pose, circular fingertip swirl (CW/CCW), and overhead fan aiming."""
+    # 1) Bent-elbow "finger to ceiling" pose: elbow down at side, wrist straight up above elbow
+    s_pt = (0.50, 0.45)
+    e_pt = (0.52, 0.62)
+    w_pt = (0.52, 0.42)
+    assert is_upward_forearm(s_pt, e_pt, w_pt, torso_h=0.20, nose_pt=(0.45, 0.36)) is True
+    # Hand right at nose/mouth (drinking/scratching) must be rejected
+    assert is_upward_forearm(s_pt, e_pt, (0.46, 0.37), torso_h=0.20, nose_pt=(0.45, 0.36)) is False
+    # Horizontal forearm must be rejected
+    assert is_upward_forearm(s_pt, e_pt, (0.72, 0.62), torso_h=0.20) is False
+
+    # 2) Circular swirl (CW and CCW) -> True; jitter or vertical swipe -> False
+    cw = [(i * 0.05, 500 + 30 * np.cos(i * 0.35), 300 + 30 * np.sin(i * 0.35), 40.0) for i in range(18)]
+    ccw = [(i * 0.05, 500 + 30 * np.cos(-i * 0.35), 300 + 30 * np.sin(-i * 0.35), 40.0) for i in range(18)]
+    jitter = [(i * 0.05, 500 + (i % 2) * 1.5, 300 - (i % 2) * 1.5, 40.0) for i in range(18)]
+    vertical_swipe = [(i * 0.05, 500.0, 350.0 - i * 8.0, 40.0) for i in range(18)]
+    assert detect_swirl(cw) is True
+    assert detect_swirl(ccw) is True
+    assert detect_swirl(jitter) is False
+    assert detect_swirl(vertical_swipe) is False
+
+    # 3) Overhead aiming magnet prefers fan.* when pointing up toward overlapping fan + light
+    eng = SpatialVisionEngine()
+    fan_z = DeviceZone.from_rect("fan.living_room_ceiling_fan", "Ceiling Fan", 0.45, 0.12, 0.58, 0.25)
+    light_z = DeviceZone.from_rect("light.ceiling_fan", "Fan Light", 0.49, 0.19, 0.55, 0.27)
+    aimed = eng._aim_overhead((0.52, 0.55), 0.0, -1.0, [light_z, fan_z])
+    assert aimed is not None and aimed[0] == "fan.living_room_ceiling_fan"
